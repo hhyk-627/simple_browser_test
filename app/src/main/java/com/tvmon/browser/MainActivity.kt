@@ -3,6 +3,7 @@ package com.tvmon.browser
 import android.annotation.SuppressLint
 import android.content.pm.ActivityInfo
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.os.Bundle
 import android.os.Message
 import android.view.View
@@ -12,7 +13,6 @@ import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
-import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import java.io.ByteArrayInputStream
@@ -25,35 +25,45 @@ class MainActivity : AppCompatActivity() {
     private lateinit var topMenuScroll: HorizontalScrollView
     private lateinit var bottomBar: LinearLayout
 
+    private lateinit var btnHome: Button
+    private lateinit var btnMovie: Button
+    private lateinit var btnDrama: Button
+    private lateinit var btnAnime: Button
+    private lateinit var btnClassic: Button
+    private lateinit var categoryButtons: List<Button>
+
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
 
     private val baseUrl = "https://tvmon1.com/"
 
-    // 주요 광고 및 트래커 도메인 차단 목록
+    // 순수 광고 네트워크 도메인만 차단 (스트리밍 플레이어 서버는 차단하지 않음)
     private val blockedHosts = listOf(
         "doubleclick.net", "googlesyndication.com", "googleadservices.com",
         "adnxs.com", "popads.net", "popcash.net", "exoclick.com",
         "juicyads.com", "trafficjunky.com", "propellerads.com",
         "mgid.com", "taboola.com", "outbrain.com", "adsterra.com",
         "clickadu.com", "hilltopads.net", "ero-advertising.com",
-        "mc.yandex.ru", "kakao.com/ad", "criteo.com"
+        "mc.yandex.ru", "criteo.com"
     )
 
-    // 페이지 시작 즉시 주입할 사전 광고 숨김 CSS + MutationObserver 스크립트
-    private val instantAdBlockJs = """
+    // 사이트 자체 상단 헤더(3선 버튼, TVMON 로고, 로그인) + 배너 광고 즉시 숨김 CSS/JS
+    private val instantCleanJs = """
         (function() {
             window.open = function() { return null; };
 
             const css = `
+                /* 사이트 자체 상단 바(3선 메뉴, TVMON 로고, 로그인) 숨김 */
+                header, nav, .header, #header, .navbar, .top-bar, .gnb,
+                a[href*="login"], a[href*="signin"], button[class*="menu"],
+
+                /* 배너 및 팝업 광고 숨김 */
                 iframe[src*="ad"], iframe[id*="ad"],
                 div[class*="banner"], div[id*="banner"],
                 div[class*="popup"], div[id*="popup"],
                 div[class*="ads"], div[id*="ads"],
                 div[class*="sponsor"], div[id*="sponsor"],
-                div[class*="float"], div[id*="float"],
-                a[target="_blank"] > img,
-                img[src*="banner"], img[src*="/ad/"], img[src*="_ad"] {
+                a[target="_blank"] > img {
                     display: none !important;
                     visibility: hidden !important;
                     height: 0 !important;
@@ -64,31 +74,32 @@ class MainActivity : AppCompatActivity() {
             `;
 
             function applyStyle() {
-                if (!document.getElementById('tvmon-adblock-style')) {
+                if (!document.getElementById('tvmon-clean-style')) {
                     const style = document.createElement('style');
-                    style.id = 'tvmon-adblock-style';
+                    style.id = 'tvmon-clean-style';
                     style.textContent = css;
                     (document.head || document.documentElement).appendChild(style);
                 }
+
+                // 상단 로고/로그인/3선 버튼이 포함된 최상단 고정 박스 추가 탐색 후 숨김
+                document.querySelectorAll('header, nav, div').forEach(el => {
+                    const text = el.innerText || '';
+                    if (el.offsetHeight > 0 && el.offsetHeight < 90 &&
+                        text.includes('로그인') && !el.querySelector('video')) {
+                        el.style.setProperty('display', 'none', 'important');
+                    }
+                });
             }
 
             applyStyle();
 
-            // DOM이 새로 추가될 때마다 0.01초 단위로 즉시 감시하여 제거
             const observer = new MutationObserver(function() {
                 applyStyle();
-                document.querySelectorAll('a[target="_blank"] img').forEach(img => {
-                    const anchor = img.closest('a');
-                    if (anchor && !anchor.closest('video')) {
-                        anchor.style.setProperty('display', 'none', 'important');
-                    }
-                });
             });
 
-            observer.observe(document.documentElement, {
-                childList: true,
-                subtree: true
-            });
+            if (document.documentElement) {
+                observer.observe(document.documentElement, { childList: true, subtree: true });
+            }
         })();
     """.trimIndent()
 
@@ -103,11 +114,32 @@ class MainActivity : AppCompatActivity() {
         topMenuScroll = findViewById(R.id.topMenuScroll)
         bottomBar = findViewById(R.id.bottomBar)
 
+        btnHome = findViewById(R.id.btnHome)
+        btnMovie = findViewById(R.id.btnMovie)
+        btnDrama = findViewById(R.id.btnDrama)
+        btnAnime = findViewById(R.id.btnAnime)
+        btnClassic = findViewById(R.id.btnClassic)
+        categoryButtons = listOf(btnHome, btnMovie, btnDrama, btnAnime, btnClassic)
+
+        // 시작 시 '홈' 탭을 노란색으로 활성화
+        highlightTab(btnHome)
+
         setupWebView()
         setupButtons()
         setupBackNavigation()
 
         webView.loadUrl(baseUrl)
+    }
+
+    // 선택한 탭만 노란색(#FFCC00), 나머지는 흰색(#FFFFFF)으로 변경
+    private fun highlightTab(selectedButton: Button) {
+        categoryButtons.forEach { button ->
+            if (button == selectedButton) {
+                button.setTextColor(Color.parseColor("#FFCC00"))
+            } else {
+                button.setTextColor(Color.parseColor("#FFFFFF"))
+            }
+        }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -116,6 +148,7 @@ class MainActivity : AppCompatActivity() {
             javaScriptEnabled = true
             domStorageEnabled = true
             databaseEnabled = true
+            cacheMode = WebSettings.LOAD_DEFAULT
             mediaPlaybackRequiresUserGesture = false
             allowFileAccess = false
             setSupportMultipleWindows(false)
@@ -128,56 +161,54 @@ class MainActivity : AppCompatActivity() {
 
         webView.webViewClient = object : WebViewClient() {
 
+            // 외부 스트리밍 플레이어 iframe 로딩을 막지 않고, 명백한 광고/앱설치 유도만 차단
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                 val url = request?.url?.toString() ?: return false
                 val host = request.url?.host ?: ""
 
-                if (host.contains("tvmon") || isAllowedVideoHost(host)) {
-                    return false
-                }
-
                 if (isBlockedDomain(host) || url.startsWith("intent://") || url.startsWith("market://")) {
                     return true
                 }
-
-                Toast.makeText(this@MainActivity, "외부 광고 이동 차단됨", Toast.LENGTH_SHORT).show()
-                return true
+                return false
             }
 
-            // 네트워크 레벨에서 광고 도메인 + 배너 이미지 URL 사전 차단
+            // 광고 도메인만 네트워크 차단 (썸네일/전체회차/플레이어 JS는 정상 통과)
             override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
-                val url = request?.url?.toString()?.lowercase() ?: return super.shouldInterceptRequest(view, request)
-                val host = request.url?.host ?: ""
-
-                if (isBlockedDomain(host) || isBannerAssetUrl(url)) {
+                val host = request?.url?.host ?: return super.shouldInterceptRequest(view, request)
+                if (isBlockedDomain(host)) {
                     return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream("".toByteArray()))
                 }
                 return super.shouldInterceptRequest(view, request)
             }
 
-            // 페이지가 그려지기 시작하는 시점에 즉시 CSS 스타일 주입
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 progressBar.visibility = View.VISIBLE
-                view?.evaluateJavascript(instantAdBlockJs, null)
+                view?.evaluateJavascript(instantCleanJs, null)
             }
 
             override fun onPageCommitVisible(view: WebView?, url: String?) {
                 super.onPageCommitVisible(view, url)
-                view?.evaluateJavascript(instantAdBlockJs, null)
+                view?.evaluateJavascript(instantCleanJs, null)
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 progressBar.visibility = View.GONE
-                view?.evaluateJavascript(instantAdBlockJs, null)
+                view?.evaluateJavascript(instantCleanJs, null)
+            }
+
+            // 일시적 네트워크 지연으로 에러 페이지가 뜨면 1회 자동 재시도
+            override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
+                if (request?.isForMainFrame == true) {
+                    view?.postDelayed({ view.reload() }, 1000)
+                }
             }
         }
 
         webView.webChromeClient = object : WebChromeClient() {
             override fun onProgressChanged(view: WebView?, newProgress: Int) {
                 progressBar.progress = newProgress
-                // 로딩 도중에도 돔이 생성될 때마다 즉시 차단 스타일 적용
-                if (newProgress in 10..90) {
-                    view?.evaluateJavascript(instantAdBlockJs, null)
+                if (newProgress in 15..90) {
+                    view?.evaluateJavascript(instantCleanJs, null)
                 }
                 if (newProgress == 100) progressBar.visibility = View.GONE
             }
@@ -219,49 +250,73 @@ class MainActivity : AppCompatActivity() {
         return blockedHosts.any { host.contains(it, ignoreCase = true) }
     }
 
-    private fun isBannerAssetUrl(url: String): Boolean {
-        // 영상 스트리밍/포스터 썸네일은 제외하고 배너성 경로만 차단
-        if (url.contains("thumb") || url.contains("poster") || url.contains("m3u8") || url.contains(".ts")) {
-            return false
-        }
-        val bannerKeywords = listOf("/banner", "banner_", "_banner", "/ads/", "/ad/", "popup", "sponsor")
-        return bannerKeywords.any { url.contains(it) }
-    }
-
-    private fun isAllowedVideoHost(host: String): Boolean {
-        val videoKeywords = listOf("cdn", "stream", "video", "player", "hls", "m3u8", "cloudfront", "akamai", "fastly")
-        return videoKeywords.any { host.contains(it, ignoreCase = true) }
-    }
-
-    private fun navigateToCategory(categoryName: String) {
+    // 숨겨진 모바일 메뉴 내부의 <a> 태그에서 실제 href URL을 추출해 직접 이동
+    private fun navigateToCategory(categoryName: String, fallbackKeywords: List<String>) {
+        val keywordsJson = fallbackKeywords.joinToString(",") { "\"$it\"" }
         val script = """
             (function() {
-                const links = Array.from(document.querySelectorAll('a, button, li, span'));
-                const target = links.find(el => el.textContent && el.textContent.trim() === '$categoryName');
-                if (target) {
-                    target.click();
-                    return 'CLICKED';
+                const keywords = [$keywordsJson];
+                const anchors = Array.from(document.querySelectorAll('a[href]'));
+
+                // 1순위: 텍스트가 정확히 일치하는 <a> 태그의 href 추출
+                for (const a of anchors) {
+                    const txt = (a.textContent || '').replace(/\s+/g, ' ').trim();
+                    if (txt === '$categoryName' && a.href && !a.href.endsWith('#') && !a.href.startsWith('javascript')) {
+                        return a.href;
+                    }
                 }
-                return 'NOT_FOUND';
+
+                // 2순위: 키워드가 포함된 메뉴 <a> 태그의 href 추출
+                for (const a of anchors) {
+                    const txt = (a.textContent || '').replace(/\s+/g, ' ').trim();
+                    if (keywords.some(k => txt.includes(k)) && a.href && !a.href.endsWith('#') && !a.href.startsWith('javascript')) {
+                        return a.href;
+                    }
+                }
+                return '';
             })();
         """.trimIndent()
 
-        webView.evaluateJavascript(script) { result ->
-            if (result != "\"CLICKED\"") {
+        webView.evaluateJavascript(script) { rawResult ->
+            val targetUrl = rawResult?.trim('"') ?: ""
+            if (targetUrl.startsWith("http")) {
+                webView.loadUrl(targetUrl)
+            } else {
+                // 현재 페이지에서 못 찾으면 홈으로 이동 후 재탐색
                 webView.loadUrl(baseUrl)
                 webView.postDelayed({
-                    webView.evaluateJavascript(script, null)
+                    webView.evaluateJavascript(script) { retryResult ->
+                        val retryUrl = retryResult?.trim('"') ?: ""
+                        if (retryUrl.startsWith("http")) {
+                            webView.loadUrl(retryUrl)
+                        }
+                    }
                 }, 1500)
             }
         }
     }
 
     private fun setupButtons() {
-        findViewById<Button>(R.id.btnHome).setOnClickListener { webView.loadUrl(baseUrl) }
-        findViewById<Button>(R.id.btnMovie).setOnClickListener { navigateToCategory("영화") }
-        findViewById<Button>(R.id.btnDrama).setOnClickListener { navigateToCategory("방송 프로그램") }
-        findViewById<Button>(R.id.btnAnime).setOnClickListener { navigateToCategory("애니메이션") }
-        findViewById<Button>(R.id.btnClassic).setOnClickListener { navigateToCategory("추억의 자료") }
+        btnHome.setOnClickListener {
+            highlightTab(btnHome)
+            webView.loadUrl(baseUrl)
+        }
+        btnMovie.setOnClickListener {
+            highlightTab(btnMovie)
+            navigateToCategory("영화", listOf("영화"))
+        }
+        btnDrama.setOnClickListener {
+            highlightTab(btnDrama)
+            navigateToCategory("방송 프로그램", listOf("방송", "드라마", "예능"))
+        }
+        btnAnime.setOnClickListener {
+            highlightTab(btnAnime)
+            navigateToCategory("애니메이션", listOf("애니"))
+        }
+        btnClassic.setOnClickListener {
+            highlightTab(btnClassic)
+            navigateToCategory("추억의 자료", listOf("추억"))
+        }
 
         findViewById<Button>(R.id.btnBack).setOnClickListener {
             if (webView.canGoBack()) webView.goBack()
