@@ -18,8 +18,6 @@ import android.widget.ProgressBar
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import java.io.ByteArrayInputStream
-import java.net.HttpURLConnection
-import java.net.URL
 
 class MainActivity : AppCompatActivity() {
 
@@ -43,7 +41,7 @@ class MainActivity : AppCompatActivity() {
     private val mobileUserAgent =
         "Mozilla/5.0 (Linux; Android 14; SM-S936B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
 
-    // 순수 외부 광고 네트워크 도메인만 차단 (스트리밍/CDN 서버는 절대 차단하지 않음)
+    // 순수 외부 광고 네트워크 도메인만 차단
     private val blockedHosts = listOf(
         "doubleclick.net", "googlesyndication.com", "googleadservices.com",
         "adnxs.com", "popads.net", "popcash.net", "exoclick.com",
@@ -53,7 +51,7 @@ class MainActivity : AppCompatActivity() {
         "mc.yandex.ru", "criteo.com"
     )
 
-    // 상단 헤더(3선+TVMON) 제거 + 배너 광고 제거 + 하단 바(검색만 남김) 정리 스크립트
+    // 상단 헤더(3선+TVMON+로그인) 숨김 + 모든 홍보 배너 및 빈 여백 제거 + 하단 바(검색만 유지)
     private val instantCleanJs = """
         (function() {
             window.open = function() { return null; };
@@ -63,10 +61,29 @@ class MainActivity : AppCompatActivity() {
                 iframe[src*="doubleclick"], iframe[src*="googlesyndication"],
                 .banner, #banner, .ad-banner, .top-banner, .bottom-banner,
                 .popup, #popup, .layer-popup, .sponsor, #sponsor,
-                a[target="_blank"] > img {
+                img[src*=".gif"] {
                     display: none !important;
                 }
             `;
+
+            function hideBannerElement(img) {
+                if (!img || img.closest('video')) return;
+                img.style.setProperty('display', 'none', 'important');
+
+                const a = img.closest('a');
+                if (a && !a.querySelector('video') && (a.innerText || '').trim().length < 15) {
+                    a.style.setProperty('display', 'none', 'important');
+                }
+
+                // 배너를 감싸는 2열 그리드 칸(div/li)까지 함께 숨겨 빈 공간 제거
+                const cell = (a || img).parentElement;
+                if (cell && (cell.tagName === 'DIV' || cell.tagName === 'LI')) {
+                    const cellText = (cell.innerText || '').trim();
+                    if (cellText.length < 15 && !cell.querySelector('video') && !cell.querySelector('iframe') && !cell.querySelector('input')) {
+                        cell.style.setProperty('display', 'none', 'important');
+                    }
+                }
+            }
 
             function applyClean() {
                 const targetParent = document.head || document.documentElement;
@@ -77,19 +94,57 @@ class MainActivity : AppCompatActivity() {
                     targetParent.appendChild(style);
                 }
 
-                // 1. 상단 3선 버튼 + TVMON 로고 줄만 핀포인트 숨김
-                document.querySelectorAll('header, nav, div').forEach(el => {
+                // 1. 상단 햄버거 버튼 + TVMON 로고 + 로그인 줄 완전 숨김
+                document.querySelectorAll('header, nav, div, section').forEach(el => {
                     if (el.querySelector('video') || el.querySelector('iframe') || el.querySelector('input')) return;
                     const rect = el.getBoundingClientRect();
-                    if (rect.top >= 0 && rect.top < 75 && rect.height > 25 && rect.height < 85) {
-                        const txt = (el.innerText || '').trim();
-                        if (txt === 'TVMON' || txt === 'TVMON 로그인' || txt.startsWith('TVMON')) {
+                    const txt = (el.innerText || '').trim();
+                    if (rect.top >= 0 && rect.top < 90 && rect.height > 20 && rect.height < 95) {
+                        if ((txt.includes('로그인') && txt.length < 40) ||
+                            txt.includes('TVMON') ||
+                            (rect.top < 65 && rect.height < 75 && el.querySelector('svg, i') && txt.length < 25)) {
                             el.style.setProperty('display', 'none', 'important');
                         }
                     }
                 });
 
-                // 2. 하단 고정 탭에서 '영화, 드라마, 애니, 예능, 뉴토끼' 링크만 숨김 ('검색'만 유지)
+                // 2. 도박/홍보 배너 이미지 탐지 (GIF, 외부 링크, 광고 키워드, 가로로 긴 배너 비율)
+                document.querySelectorAll('img').forEach(img => {
+                    if (img.closest('video')) return;
+                    const src = (img.src || '').toLowerCase();
+                    const alt = (img.alt || '').toLowerCase();
+                    const a = img.closest('a');
+                    const href = a ? (a.href || '').toLowerCase() : '';
+
+                    const isGif = src.includes('.gif');
+                    const isAdKeyword = /(banner|sponsor|casino|bet|slot|promo|partner|\/ad\/|_ad|ad_)/.test(src + ' ' + alt + ' ' + href);
+                    const isExternalLink = a && href.startsWith('http') && !href.includes('tvmon') && !href.includes('tmdb') && !href.includes('themoviedb');
+                    const isWideBanner = img.complete && img.naturalWidth > 120 && img.naturalHeight > 20 && (img.naturalWidth / img.naturalHeight >= 2.2);
+
+                    if (isGif || isAdKeyword || isExternalLink || isWideBanner) {
+                        hideBannerElement(img);
+                    } else if (!img.complete) {
+                        img.addEventListener('load', function() {
+                            if (img.naturalWidth > 120 && img.naturalHeight > 20 && (img.naturalWidth / img.naturalHeight >= 2.2)) {
+                                hideBannerElement(img);
+                            }
+                        }, { once: true });
+                    }
+                });
+
+                // 3. 배너가 사라진 뒤 남은 빈 여백 박스 축소
+                document.querySelectorAll('div, ul, section').forEach(box => {
+                    if (box.querySelector('video') || box.querySelector('iframe') || box.querySelector('input') || box.querySelector('svg')) return;
+                    const rect = box.getBoundingClientRect();
+                    if (rect.height > 30 && rect.height < 600 && (box.innerText || '').trim().length === 0) {
+                        const visibleImgs = Array.from(box.querySelectorAll('img')).filter(i => i.offsetParent !== null && i.offsetHeight > 10);
+                        if (visibleImgs.length === 0) {
+                            box.style.setProperty('display', 'none', 'important');
+                        }
+                    }
+                });
+
+                // 4. 하단 고정 탭에서 '영화, 드라마, 애니, 예능, 뉴토끼' 숨기고 '검색'만 유지
                 const hideLabels = ['영화', '드라마', '애니', '예능', '뉴토끼'];
                 document.querySelectorAll('a, button, li').forEach(el => {
                     const rect = el.getBoundingClientRect();
@@ -98,13 +153,6 @@ class MainActivity : AppCompatActivity() {
                         if (hideLabels.includes(txt)) {
                             el.style.setProperty('display', 'none', 'important');
                         }
-                    }
-                });
-
-                // 3. 외부 광고 배너 링크 숨김
-                document.querySelectorAll('a[target="_blank"]').forEach(a => {
-                    if (a.querySelector('img') && !a.href.includes('tvmon')) {
-                        a.style.setProperty('display', 'none', 'important');
                     }
                 });
             }
@@ -124,7 +172,6 @@ class MainActivity : AppCompatActivity() {
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // 영상 시청 중 화면 자동 꺼짐 방지
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         setContentView(R.layout.activity_main)
 
@@ -169,12 +216,11 @@ class MainActivity : AppCompatActivity() {
                 webView.evaluateJavascript(instantCleanJs, null)
                 webView.visibility = View.VISIBLE
             }
-        }, 800)
+        }, 700)
     }
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun setupWebView() {
-        // 동영상 하드웨어 디코딩 강제 활성화
         webView.setLayerType(View.LAYER_TYPE_HARDWARE, null)
 
         val cookieManager = CookieManager.getInstance()
@@ -210,37 +256,10 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
-                val urlStr = request?.url?.toString() ?: return super.shouldInterceptRequest(view, request)
-                val host = request.url?.host ?: return super.shouldInterceptRequest(view, request)
-
-                // 1. 순수 광고 도메인 차단
+                val host = request?.url?.host ?: return super.shouldInterceptRequest(view, request)
                 if (isBlockedDomain(host)) {
                     return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream("".toByteArray()))
                 }
-
-                // 2. 스트리밍 플레이어 페이지(bunny-video 등) 요청 시 Referer 헤더를 강제 부착하여 서버 거부 방지
-                if (host.contains("bunny-video") || urlStr.contains("/v/")) {
-                    try {
-                        val conn = URL(urlStr).openConnection() as HttpURLConnection
-                        conn.requestMethod = "GET"
-                        conn.setRequestProperty("User-Agent", mobileUserAgent)
-                        conn.setRequestProperty("Referer", baseUrl)
-                        conn.setRequestProperty("Origin", "https://tvmon1.com")
-                        conn.connectTimeout = 8000
-                        conn.readTimeout = 8000
-                        val contentType = conn.contentType ?: "text/html"
-                        val mimeType = contentType.substringBefore(";").trim()
-                        val encoding = if (contentType.contains("charset=")) {
-                            contentType.substringAfter("charset=").trim()
-                        } else {
-                            "UTF-8"
-                        }
-                        return WebResourceResponse(mimeType, encoding, conn.inputStream)
-                    } catch (e: Exception) {
-                        // 실패 시 기본 WebView 처리로 폴백
-                    }
-                }
-
                 return super.shouldInterceptRequest(view, request)
             }
 
@@ -254,7 +273,7 @@ class MainActivity : AppCompatActivity() {
                 view?.postDelayed({
                     view.evaluateJavascript(instantCleanJs, null)
                     view.visibility = View.VISIBLE
-                }, 100)
+                }, 150)
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
@@ -282,7 +301,6 @@ class MainActivity : AppCompatActivity() {
                 return false
             }
 
-            // 미디어/DRM 재생 권한 요청 자동 승인
             override fun onPermissionRequest(request: PermissionRequest?) {
                 request?.grant(request.resources)
             }
