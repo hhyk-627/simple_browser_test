@@ -8,6 +8,7 @@ import android.net.http.SslError
 import android.os.Bundle
 import android.os.Message
 import android.view.View
+import android.view.WindowManager
 import android.webkit.*
 import android.widget.Button
 import android.widget.FrameLayout
@@ -17,6 +18,8 @@ import android.widget.ProgressBar
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import java.io.ByteArrayInputStream
+import java.net.HttpURLConnection
+import java.net.URL
 
 class MainActivity : AppCompatActivity() {
 
@@ -37,8 +40,10 @@ class MainActivity : AppCompatActivity() {
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
 
     private val baseUrl = "https://tvmon1.com/"
+    private val mobileUserAgent =
+        "Mozilla/5.0 (Linux; Android 14; SM-S936B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
 
-    // 순수 광고 네트워크 도메인만 차단 (bunny-video.com 등 스트리밍 서버는 허용)
+    // 순수 외부 광고 네트워크 도메인만 차단 (스트리밍/CDN 서버는 절대 차단하지 않음)
     private val blockedHosts = listOf(
         "doubleclick.net", "googlesyndication.com", "googleadservices.com",
         "adnxs.com", "popads.net", "popcash.net", "exoclick.com",
@@ -55,64 +60,63 @@ class MainActivity : AppCompatActivity() {
 
             const css = `
                 header, nav, .header, #header, .navbar, .top-bar, .gnb,
-                iframe[src*="ad"], iframe[id*="ad"],
-                div[class*="banner"], div[id*="banner"],
-                div[class*="popup"], div[id*="popup"],
-                div[class*="ads"], div[id*="ads"],
-                div[class*="sponsor"], div[id*="sponsor"],
+                iframe[src*="doubleclick"], iframe[src*="googlesyndication"],
+                .banner, #banner, .ad-banner, .top-banner, .bottom-banner,
+                .popup, #popup, .layer-popup, .sponsor, #sponsor,
                 a[target="_blank"] > img {
                     display: none !important;
-                    visibility: hidden !important;
-                    height: 0 !important;
-                    max-height: 0 !important;
-                    overflow: hidden !important;
-                    pointer-events: none !important;
                 }
             `;
 
             function applyClean() {
-                if (!document.getElementById('tvmon-clean-style')) {
+                const targetParent = document.head || document.documentElement;
+                if (targetParent && !document.getElementById('tvmon-clean-style')) {
                     const style = document.createElement('style');
                     style.id = 'tvmon-clean-style';
                     style.textContent = css;
-                    (document.head || document.documentElement).appendChild(style);
+                    targetParent.appendChild(style);
                 }
 
-                // 1. 상단 3선 버튼 + TVMON 로고 줄 제거
-                document.querySelectorAll('div, header, nav, section').forEach(el => {
-                    if (el.querySelector('video') || el.querySelector('iframe[src*="bunny"]')) return;
+                // 1. 상단 3선 버튼 + TVMON 로고 줄만 핀포인트 숨김
+                document.querySelectorAll('header, nav, div').forEach(el => {
+                    if (el.querySelector('video') || el.querySelector('iframe') || el.querySelector('input')) return;
                     const rect = el.getBoundingClientRect();
-                    const html = el.innerHTML || '';
-                    const txt = (el.innerText || '').trim();
-                    if (rect.top >= 0 && rect.top < 80 && rect.height > 20 && rect.height < 90) {
-                        if (txt.includes('TVMON') || html.includes('tvmon') || html.includes('fa-bars') || html.includes('hamburger')) {
+                    if (rect.top >= 0 && rect.top < 75 && rect.height > 25 && rect.height < 85) {
+                        const txt = (el.innerText || '').trim();
+                        if (txt === 'TVMON' || txt === 'TVMON 로그인' || txt.startsWith('TVMON')) {
                             el.style.setProperty('display', 'none', 'important');
                         }
                     }
                 });
 
-                // 2. 하단 고정 메뉴에서 '영화, 드라마, 애니, 예능, 뉴토끼' 숨기고 '검색'만 유지
+                // 2. 하단 고정 탭에서 '영화, 드라마, 애니, 예능, 뉴토끼' 링크만 숨김 ('검색'만 유지)
                 const hideLabels = ['영화', '드라마', '애니', '예능', '뉴토끼'];
-                document.querySelectorAll('a, button, li, div').forEach(el => {
+                document.querySelectorAll('a, button, li').forEach(el => {
                     const rect = el.getBoundingClientRect();
-                    // 화면 하단 120px 이내에 위치한 하단 내비게이션 요소만 대상으로 지정
-                    if (rect.bottom > window.innerHeight - 120 && rect.height > 20 && rect.height < 95) {
+                    if (rect.bottom > window.innerHeight - 100 && rect.height > 20 && rect.height < 85) {
                         const txt = (el.innerText || '').trim();
                         if (hideLabels.includes(txt)) {
                             el.style.setProperty('display', 'none', 'important');
                         }
                     }
                 });
+
+                // 3. 외부 광고 배너 링크 숨김
+                document.querySelectorAll('a[target="_blank"]').forEach(a => {
+                    if (a.querySelector('img') && !a.href.includes('tvmon')) {
+                        a.style.setProperty('display', 'none', 'important');
+                    }
+                });
             }
 
-            applyClean();
-
-            const observer = new MutationObserver(function() {
-                applyClean();
-            });
-
             if (document.documentElement) {
+                applyClean();
+                const observer = new MutationObserver(function() {
+                    applyClean();
+                });
                 observer.observe(document.documentElement, { childList: true, subtree: true });
+            } else {
+                document.addEventListener('DOMContentLoaded', applyClean);
             }
         })();
     """.trimIndent()
@@ -120,6 +124,8 @@ class MainActivity : AppCompatActivity() {
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // 영상 시청 중 화면 자동 꺼짐 방지
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         setContentView(R.layout.activity_main)
 
         webView = findViewById(R.id.webView)
@@ -154,22 +160,23 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // 페이지 전환 시 배너 깜빡임을 원천 차단하기 위해 잠깐 숨겼다가 CSS 적용 직후 표시
     private fun loadUrlSmoothly(url: String) {
         webView.visibility = View.INVISIBLE
-        webView.loadUrl(url)
-        // 네트워크가 느릴 경우를 대비한 안전 복구 타이머
+        val headers = mapOf("Referer" to baseUrl)
+        webView.loadUrl(url, headers)
         webView.postDelayed({
             if (webView.visibility != View.VISIBLE) {
                 webView.evaluateJavascript(instantCleanJs, null)
                 webView.visibility = View.VISIBLE
             }
-        }, 1200)
+        }, 800)
     }
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun setupWebView() {
-        // 동영상 스트리밍 서버(bunny-video 등)의 서드파티 쿠키 및 인증 토큰 허용
+        // 동영상 하드웨어 디코딩 강제 활성화
+        webView.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+
         val cookieManager = CookieManager.getInstance()
         cookieManager.setAcceptCookie(true)
         cookieManager.setAcceptThirdPartyCookies(webView, true)
@@ -181,12 +188,13 @@ class MainActivity : AppCompatActivity() {
             cacheMode = WebSettings.LOAD_DEFAULT
             mediaPlaybackRequiresUserGesture = false
             allowFileAccess = false
+            allowContentAccess = true
             setSupportMultipleWindows(false)
             javaScriptCanOpenWindowsAutomatically = false
             useWideViewPort = true
             loadWithOverviewMode = true
             mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-            userAgentString = "Mozilla/5.0 (Linux; Android 14; SM-S936B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
+            userAgentString = mobileUserAgent
         }
 
         webView.webViewClient = object : WebViewClient() {
@@ -202,16 +210,42 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
-                val host = request?.url?.host ?: return super.shouldInterceptRequest(view, request)
+                val urlStr = request?.url?.toString() ?: return super.shouldInterceptRequest(view, request)
+                val host = request.url?.host ?: return super.shouldInterceptRequest(view, request)
+
+                // 1. 순수 광고 도메인 차단
                 if (isBlockedDomain(host)) {
                     return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream("".toByteArray()))
                 }
+
+                // 2. 스트리밍 플레이어 페이지(bunny-video 등) 요청 시 Referer 헤더를 강제 부착하여 서버 거부 방지
+                if (host.contains("bunny-video") || urlStr.contains("/v/")) {
+                    try {
+                        val conn = URL(urlStr).openConnection() as HttpURLConnection
+                        conn.requestMethod = "GET"
+                        conn.setRequestProperty("User-Agent", mobileUserAgent)
+                        conn.setRequestProperty("Referer", baseUrl)
+                        conn.setRequestProperty("Origin", "https://tvmon1.com")
+                        conn.connectTimeout = 8000
+                        conn.readTimeout = 8000
+                        val contentType = conn.contentType ?: "text/html"
+                        val mimeType = contentType.substringBefore(";").trim()
+                        val encoding = if (contentType.contains("charset=")) {
+                            contentType.substringAfter("charset=").trim()
+                        } else {
+                            "UTF-8"
+                        }
+                        return WebResourceResponse(mimeType, encoding, conn.inputStream)
+                    } catch (e: Exception) {
+                        // 실패 시 기본 WebView 처리로 폴백
+                    }
+                }
+
                 return super.shouldInterceptRequest(view, request)
             }
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 progressBar.visibility = View.VISIBLE
-                view?.evaluateJavascript(instantCleanJs, null)
             }
 
             override fun onPageCommitVisible(view: WebView?, url: String?) {
@@ -220,7 +254,7 @@ class MainActivity : AppCompatActivity() {
                 view?.postDelayed({
                     view.evaluateJavascript(instantCleanJs, null)
                     view.visibility = View.VISIBLE
-                }, 150)
+                }, 100)
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
@@ -229,7 +263,6 @@ class MainActivity : AppCompatActivity() {
                 view?.visibility = View.VISIBLE
             }
 
-            // 플레이어 iframe SSL 인증서 경고로 인한 로딩 차단 방지
             @SuppressLint("WebViewClientOnReceivedSslError")
             override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) {
                 handler?.proceed()
@@ -239,7 +272,7 @@ class MainActivity : AppCompatActivity() {
         webView.webChromeClient = object : WebChromeClient() {
             override fun onProgressChanged(view: WebView?, newProgress: Int) {
                 progressBar.progress = newProgress
-                if (newProgress in 15..95) {
+                if (newProgress in 20..95) {
                     view?.evaluateJavascript(instantCleanJs, null)
                 }
                 if (newProgress == 100) progressBar.visibility = View.GONE
@@ -247,6 +280,11 @@ class MainActivity : AppCompatActivity() {
 
             override fun onCreateWindow(view: WebView?, isDialog: Boolean, isUserGesture: Boolean, resultMsg: Message?): Boolean {
                 return false
+            }
+
+            // 미디어/DRM 재생 권한 요청 자동 승인
+            override fun onPermissionRequest(request: PermissionRequest?) {
+                request?.grant(request.resources)
             }
 
             override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
@@ -355,6 +393,16 @@ class MainActivity : AppCompatActivity() {
         findViewById<Button>(R.id.btnRefresh).setOnClickListener {
             webView.reload()
         }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        webView.onPause()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        webView.onResume()
     }
 
     private fun setupBackNavigation() {
