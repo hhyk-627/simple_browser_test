@@ -3,7 +3,6 @@ package com.tvmon.browser
 import android.annotation.SuppressLint
 import android.content.pm.ActivityInfo
 import android.graphics.Bitmap
-import android.net.Uri
 import android.os.Bundle
 import android.os.Message
 import android.view.View
@@ -41,6 +40,58 @@ class MainActivity : AppCompatActivity() {
         "mc.yandex.ru", "kakao.com/ad", "criteo.com"
     )
 
+    // 페이지 시작 즉시 주입할 사전 광고 숨김 CSS + MutationObserver 스크립트
+    private val instantAdBlockJs = """
+        (function() {
+            window.open = function() { return null; };
+
+            const css = `
+                iframe[src*="ad"], iframe[id*="ad"],
+                div[class*="banner"], div[id*="banner"],
+                div[class*="popup"], div[id*="popup"],
+                div[class*="ads"], div[id*="ads"],
+                div[class*="sponsor"], div[id*="sponsor"],
+                div[class*="float"], div[id*="float"],
+                a[target="_blank"] > img,
+                img[src*="banner"], img[src*="/ad/"], img[src*="_ad"] {
+                    display: none !important;
+                    visibility: hidden !important;
+                    height: 0 !important;
+                    max-height: 0 !important;
+                    overflow: hidden !important;
+                    pointer-events: none !important;
+                }
+            `;
+
+            function applyStyle() {
+                if (!document.getElementById('tvmon-adblock-style')) {
+                    const style = document.createElement('style');
+                    style.id = 'tvmon-adblock-style';
+                    style.textContent = css;
+                    (document.head || document.documentElement).appendChild(style);
+                }
+            }
+
+            applyStyle();
+
+            // DOM이 새로 추가될 때마다 0.01초 단위로 즉시 감시하여 제거
+            const observer = new MutationObserver(function() {
+                applyStyle();
+                document.querySelectorAll('a[target="_blank"] img').forEach(img => {
+                    const anchor = img.closest('a');
+                    if (anchor && !anchor.closest('video')) {
+                        anchor.style.setProperty('display', 'none', 'important');
+                    }
+                });
+            });
+
+            observer.observe(document.documentElement, {
+                childList: true,
+                subtree: true
+            });
+        })();
+    """.trimIndent()
+
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -67,7 +118,7 @@ class MainActivity : AppCompatActivity() {
             databaseEnabled = true
             mediaPlaybackRequiresUserGesture = false
             allowFileAccess = false
-            setSupportMultipleWindows(false) // 새 창 팝업 원천 차단
+            setSupportMultipleWindows(false)
             javaScriptCanOpenWindowsAutomatically = false
             useWideViewPort = true
             loadWithOverviewMode = true
@@ -77,58 +128,64 @@ class MainActivity : AppCompatActivity() {
 
         webView.webViewClient = object : WebViewClient() {
 
-            // 1. 외부 광고 사이트로 강제 리다이렉트 차단
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                 val url = request?.url?.toString() ?: return false
                 val host = request.url?.host ?: ""
 
-                // tvmon 도메인 및 정상 스트리밍 플레이어 호스트만 허용
                 if (host.contains("tvmon") || isAllowedVideoHost(host)) {
                     return false
                 }
 
-                // 광고 도메인 차단
                 if (isBlockedDomain(host) || url.startsWith("intent://") || url.startsWith("market://")) {
                     return true
                 }
 
-                // 그 외 알 수 없는 외부 광고 링크 차단
                 Toast.makeText(this@MainActivity, "외부 광고 이동 차단됨", Toast.LENGTH_SHORT).show()
                 return true
             }
 
-            // 2. 페이지 내 광고 스크립트/이미지 네트워크 요청 차단
+            // 네트워크 레벨에서 광고 도메인 + 배너 이미지 URL 사전 차단
             override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
-                val host = request?.url?.host ?: return super.shouldInterceptRequest(view, request)
-                if (isBlockedDomain(host)) {
+                val url = request?.url?.toString()?.lowercase() ?: return super.shouldInterceptRequest(view, request)
+                val host = request.url?.host ?: ""
+
+                if (isBlockedDomain(host) || isBannerAssetUrl(url)) {
                     return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream("".toByteArray()))
                 }
                 return super.shouldInterceptRequest(view, request)
             }
 
+            // 페이지가 그려지기 시작하는 시점에 즉시 CSS 스타일 주입
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 progressBar.visibility = View.VISIBLE
+                view?.evaluateJavascript(instantAdBlockJs, null)
             }
 
-            // 3. 페이지 로드 완료 후 배너 및 플로팅 광고 요소 DOM 제거
+            override fun onPageCommitVisible(view: WebView?, url: String?) {
+                super.onPageCommitVisible(view, url)
+                view?.evaluateJavascript(instantAdBlockJs, null)
+            }
+
             override fun onPageFinished(view: WebView?, url: String?) {
                 progressBar.visibility = View.GONE
-                injectAdBlockScript()
+                view?.evaluateJavascript(instantAdBlockJs, null)
             }
         }
 
         webView.webChromeClient = object : WebChromeClient() {
             override fun onProgressChanged(view: WebView?, newProgress: Int) {
                 progressBar.progress = newProgress
+                // 로딩 도중에도 돔이 생성될 때마다 즉시 차단 스타일 적용
+                if (newProgress in 10..90) {
+                    view?.evaluateJavascript(instantAdBlockJs, null)
+                }
                 if (newProgress == 100) progressBar.visibility = View.GONE
             }
 
-            // 팝업 창 생성 요청 차단
             override fun onCreateWindow(view: WebView?, isDialog: Boolean, isUserGesture: Boolean, resultMsg: Message?): Boolean {
                 return false
             }
 
-            // 동영상 전체화면 지원
             override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
                 if (customView != null) {
                     callback?.onCustomViewHidden()
@@ -162,41 +219,20 @@ class MainActivity : AppCompatActivity() {
         return blockedHosts.any { host.contains(it, ignoreCase = true) }
     }
 
+    private fun isBannerAssetUrl(url: String): Boolean {
+        // 영상 스트리밍/포스터 썸네일은 제외하고 배너성 경로만 차단
+        if (url.contains("thumb") || url.contains("poster") || url.contains("m3u8") || url.contains(".ts")) {
+            return false
+        }
+        val bannerKeywords = listOf("/banner", "banner_", "_banner", "/ads/", "/ad/", "popup", "sponsor")
+        return bannerKeywords.any { url.contains(it) }
+    }
+
     private fun isAllowedVideoHost(host: String): Boolean {
-        // 영상 스트리밍 서버(CDN/플레이어) 도메인은 재생을 위해 허용
         val videoKeywords = listOf("cdn", "stream", "video", "player", "hls", "m3u8", "cloudfront", "akamai", "fastly")
         return videoKeywords.any { host.contains(it, ignoreCase = true) }
     }
 
-    // 페이지 내 배너/팝업/투명 오버레이 광고 제거 스크립트
-    private fun injectAdBlockScript() {
-        val js = """
-            (function() {
-                window.open = function() { return null; };
-                const adSelectors = [
-                    'iframe[src*="ad"]', 'iframe[id*="ad"]',
-                    'div[class*="banner"]', 'div[id*="banner"]',
-                    'div[class*="popup"]', 'div[id*="popup"]',
-                    'div[class*="ads"]', 'div[id*="ads"]',
-                    'a[target="_blank"] img'
-                ];
-                function cleanAds() {
-                    adSelectors.forEach(sel => {
-                        document.querySelectorAll(sel).forEach(el => {
-                            if (!el.closest('video') && !el.querySelector('video')) {
-                                el.style.display = 'none';
-                            }
-                        });
-                    });
-                }
-                cleanAds();
-                setInterval(cleanAds, 1500);
-            })();
-        """.trimIndent()
-        webView.evaluateJavascript(js, null)
-    }
-
-    // 사이트 내 카테고리 텍스트 메뉴를 찾아 이동하는 헬퍼
     private fun navigateToCategory(categoryName: String) {
         val script = """
             (function() {
@@ -212,7 +248,6 @@ class MainActivity : AppCompatActivity() {
 
         webView.evaluateJavascript(script) { result ->
             if (result != "\"CLICKED\"") {
-                // 현재 페이지에 메뉴가 없으면 홈으로 이동 후 탐색
                 webView.loadUrl(baseUrl)
                 webView.postDelayed({
                     webView.evaluateJavascript(script, null)
