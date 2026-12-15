@@ -18,19 +18,23 @@ import android.widget.LinearLayout
 import android.widget.ProgressBar
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
+import androidx.webkit.ProxyConfig
+import androidx.webkit.ProxyController
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
-import okhttp3.CipherSuite
-import okhttp3.ConnectionSpec
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
-import okhttp3.Protocol
-import okhttp3.Request
-import okhttp3.TlsVersion
 import okhttp3.dnsoverhttps.DnsOverHttps
-import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
+import java.io.OutputStream
 import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 class MainActivity : AppCompatActivity() {
@@ -53,12 +57,18 @@ class MainActivity : AppCompatActivity() {
 
     private val baseUrl = "https://tvmon1.com/"
     private lateinit var cleanUa: String
-    private var chromeMajorVersion = "126"
-    private lateinit var okHttpClient: OkHttpClient
-    private var useDoHForMainSite = false
 
     private var pendingCategoryName: String? = null
     private var pendingCategoryKeywords: List<String>? = null
+
+    // 로컬 DoH TCP 터널 서버 변수
+    private var localProxyServer: ServerSocket? = null
+    private var localProxyPort: Int = 0
+    @Volatile
+    private var isProxyRunning = false
+    private val proxyExecutor = Executors.newCachedThreadPool()
+    private lateinit var dohDns: DnsOverHttps
+    private val dnsCache = ConcurrentHashMap<String, List<InetAddress>>()
 
     private val blockedHosts = hashSetOf(
         "doubleclick.net", "googlesyndication.com", "googleadservices.com",
@@ -69,7 +79,7 @@ class MainActivity : AppCompatActivity() {
         "mc.yandex.ru", "criteo.com"
     )
 
-    // 상단 헤더 숨김 + 홈/시청페이지 모든 배너 광고 제거 + 하단 바(검색만 유지)
+    // 상단 헤더 숨김 + 모든 배너 광고 제거 + 회차 썸네일 지연 로딩 강제 활성화 + 하단 바(검색만 유지)
     private val instantCleanJs = """
         (function() {
             window.open = function() { return null; };
@@ -79,8 +89,7 @@ class MainActivity : AppCompatActivity() {
                 iframe[src*="doubleclick"], iframe[src*="googlesyndication"],
                 .banner, #banner, .ad-banner, .top-banner, .bottom-banner, .mid-banner,
                 .popup, #popup, .layer-popup, .sponsor, #sponsor,
-                a[rel*="nofollow"], a[rel*="sponsored"],
-                img[src*=".gif"] {
+                a[rel*="nofollow"], a[rel*="sponsored"] {
                     display: none !important;
                 }
             `;
@@ -115,7 +124,20 @@ class MainActivity : AppCompatActivity() {
                     targetParent.appendChild(style);
                 }
 
-                // 1. 상단 햄버거 버튼 + TVMON 로고 + 로그인 줄 숨김
+                // 1. 지연 로딩(Lazy-load) 썸네일 속성을 실제 src로 즉시 전환 (전체회차 썸네일 로딩 해결)
+                const lazyAttrs = ['data-src', 'data-original', 'data-lazy', 'data-echo', 'data-url', 'data-img', 'data-thumb'];
+                document.querySelectorAll('img').forEach(img => {
+                    for (const attr of lazyAttrs) {
+                        const val = img.getAttribute(attr);
+                        if (val && val.length > 4 && !val.startsWith('data:')) {
+                            img.src = val;
+                            img.removeAttribute(attr);
+                            break;
+                        }
+                    }
+                });
+
+                // 2. 상단 햄버거 버튼 + TVMON 로고 + 로그인 줄 숨김
                 document.querySelectorAll('header, nav, div').forEach(el => {
                     if (el.dataset.tvmonChecked === '1') return;
                     if (el.querySelector('video') || el.querySelector('iframe') || el.querySelector('input')) return;
@@ -129,7 +151,7 @@ class MainActivity : AppCompatActivity() {
                     }
                 });
 
-                // 2. 시청 페이지(플레이어 ~ 전체회차 사이)의 배너 영역 감지
+                // 3. 시청 페이지(플레이어 ~ 전체회차 사이)의 배너 영역 감지
                 const hasPlayer = document.querySelector('iframe[src*="bunny"], iframe[src*="player"], video') !== null;
                 let episodeHeaderTop = 99999;
                 if (hasPlayer) {
@@ -144,7 +166,7 @@ class MainActivity : AppCompatActivity() {
                     });
                 }
 
-                // 3. 모든 배너 이미지 감지 (가로형 비율 >= 1.92, GIF, 외부 링크, 시청 페이지 플레이어 하단 배너)
+                // 4. 배너 광고 이미지 감지 (지연 로딩 썸네일은 제외하고 실제 배너만 제거)
                 document.querySelectorAll('img').forEach(img => {
                     if (img.closest('video') || img.dataset.bannerChecked === '1') return;
                     const src = (img.src || '').toLowerCase();
@@ -153,7 +175,13 @@ class MainActivity : AppCompatActivity() {
                     const href = a ? (a.href || '').toLowerCase() : '';
                     const onclick = a ? (a.getAttribute('onclick') || '').toLowerCase() : '';
 
-                    const isGif = src.includes('.gif');
+                    // 회차/포스터 내부 링크는 배너 검사 제외
+                    const isContentLink = href.includes('/watch') || href.includes('/view') || href.includes('/board') || href.includes('/movie') || href.includes('/drama') || href.includes('/ani');
+                    if (isContentLink) {
+                        img.dataset.bannerChecked = '1';
+                        return;
+                    }
+
                     const isAdKeyword = /(banner|sponsor|casino|bet|slot|promo|partner|\/ad\/|_ad|ad_|\/go\/)/.test(src + ' ' + alt + ' ' + href + ' ' + onclick);
                     const isExternalOrPopup = a && (
                         a.target === '_blank' ||
@@ -162,11 +190,10 @@ class MainActivity : AppCompatActivity() {
                         (href.startsWith('http') && !href.includes('tvmon') && !href.includes('tmdb'))
                     );
 
-                    // 시청 페이지에서 '전체회차' 목록보다 위쪽에 있는 120px 이상 이미지는 모두 배너 광고
                     const imgTop = img.getBoundingClientRect().top + window.scrollY;
                     const isWatchPageMidBanner = hasPlayer && imgTop > 0 && imgTop < episodeHeaderTop && (img.offsetWidth > 120 || img.naturalWidth > 120);
 
-                    if (isGif || isAdKeyword || isExternalOrPopup || isWatchPageMidBanner) {
+                    if (isAdKeyword || isExternalOrPopup || isWatchPageMidBanner) {
                         img.dataset.bannerChecked = '1';
                         hideBannerAndCell(img);
                         return;
@@ -187,7 +214,7 @@ class MainActivity : AppCompatActivity() {
                     }
                 });
 
-                // 4. CSS background-image로 된 배너 박스 숨김
+                // 5. CSS background-image로 된 배너 박스 숨김
                 document.querySelectorAll('a[style*="background"], div[style*="background"]').forEach(el => {
                     if (el.dataset.bgChecked === '1' || el.querySelector('video') || el.querySelector('iframe')) return;
                     const bg = (el.style.backgroundImage || '').toLowerCase();
@@ -200,20 +227,12 @@ class MainActivity : AppCompatActivity() {
                     }
                 });
 
-                // 5. 배너가 들어있던 그리드 박스 빈 공간 접기
+                // 6. 배너가 들어있던 그리드 박스 빈 공간 접기
                 document.querySelectorAll('[data-had-banner="1"]').forEach(box => {
                     if (box.querySelector('video') || box.querySelector('iframe') || box.querySelector('input')) return;
                     const visibleChildren = Array.from(box.children).filter(c => c.style.display !== 'none' && c.offsetHeight > 10);
                     if (visibleChildren.length === 0) {
                         box.style.setProperty('display', 'none', 'important');
-                    }
-                });
-
-                // 6. 지연 로딩(Lazy-load) 썸네일 즉시 활성화
-                document.querySelectorAll('img[data-src], img[data-original], img[data-lazy]').forEach(img => {
-                    const realSrc = img.getAttribute('data-src') || img.getAttribute('data-original') || img.getAttribute('data-lazy');
-                    if (realSrc && (!img.src || img.src.startsWith('data:') || img.src.includes('loading'))) {
-                        img.src = realSrc;
                     }
                 });
 
@@ -270,39 +289,35 @@ class MainActivity : AppCompatActivity() {
 
         highlightTab(btnHome)
 
-        initBrowserGradeDoHClient()
+        initDoHResolver()
+        startLocalConnectTunnel()
         setupWebView()
         setupButtons()
         setupBackNavigation()
 
-        loadUrlWithoutFlash(baseUrl)
+        // WebView에 로컬 DoH TCP 터널 적용 후 첫 페이지 로드
+        if (localProxyPort > 0 && WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+            val proxyConfig = ProxyConfig.Builder()
+                .addProxyRule("127.0.0.1:$localProxyPort")
+                .addDirect()
+                .build()
+            ProxyController.getInstance().setProxyOverride(
+                proxyConfig,
+                { command -> command.run() },
+                { loadUrlWithoutFlash(baseUrl) }
+            )
+        } else {
+            loadUrlWithoutFlash(baseUrl)
+        }
     }
 
-    // 안드로이드 기본 BoringSSL(Conscrypt)과 크롬 TLS 1.3/1.2 암호화 순서를 유지한 DoH 클라이언트
-    private fun initBrowserGradeDoHClient() {
-        val chromeTlsSpec = ConnectionSpec.Builder(ConnectionSpec.MODERN_TLS)
-            .tlsVersions(TlsVersion.TLS_1_3, TlsVersion.TLS_1_2)
-            .cipherSuites(
-                CipherSuite.TLS_AES_128_GCM_SHA256,
-                CipherSuite.TLS_AES_256_GCM_SHA384,
-                CipherSuite.TLS_CHACHA20_POLY1305_SHA256,
-                CipherSuite.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
-                CipherSuite.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
-                CipherSuite.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
-                CipherSuite.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
-                CipherSuite.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
-                CipherSuite.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
-            )
-            .build()
-
+    private fun initDoHResolver() {
         val bootstrapClient = OkHttpClient.Builder()
-            .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
-            .connectionSpecs(listOf(chromeTlsSpec, ConnectionSpec.CLEARTEXT))
-            .connectTimeout(12, TimeUnit.SECONDS)
-            .readTimeout(25, TimeUnit.SECONDS)
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(10, TimeUnit.SECONDS)
             .build()
 
-        val dohDns = DnsOverHttps.Builder()
+        dohDns = DnsOverHttps.Builder()
             .client(bootstrapClient)
             .url("https://cloudflare-dns.com/dns-query".toHttpUrl())
             .bootstrapDnsHosts(
@@ -312,12 +327,190 @@ class MainActivity : AppCompatActivity() {
                 InetAddress.getByName("8.8.4.4")
             )
             .build()
+    }
 
-        okHttpClient = bootstrapClient.newBuilder()
-            .dns(dohDns)
-            .followRedirects(true)
-            .followSslRedirects(true)
-            .build()
+    private fun resolveHostWithDoH(host: String): List<InetAddress> {
+        dnsCache[host]?.let { return it }
+        val resolved = try {
+            dohDns.lookup(host)
+        } catch (e: Exception) {
+            InetAddress.getAllByName(host).toList()
+        }
+        if (resolved.isNotEmpty()) {
+            dnsCache[host] = resolved
+        }
+        return resolved
+    }
+
+    // 진짜 Chromium 엔진이 직접 TLS/HTTP2 핸드셰이크를 수행하도록 Raw TCP 바이트만 중계하는 로컬 터널
+    private fun startLocalConnectTunnel() {
+        try {
+            val server = ServerSocket(0, 64, InetAddress.getByName("127.0.0.1"))
+            localProxyServer = server
+            localProxyPort = server.localPort
+            isProxyRunning = true
+
+            proxyExecutor.execute {
+                while (isProxyRunning) {
+                    try {
+                        val client = server.accept()
+                        proxyExecutor.execute { handleTunnelClient(client) }
+                    } catch (e: Exception) {
+                        if (!isProxyRunning) break
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            localProxyPort = 0
+        }
+    }
+
+    // BufferedReader를 쓰지 않고 바이트 단위로 \r\n을 읽어 이후 TLS ClientHello 바이트 손실 방지
+    private fun readLineBytes(input: InputStream): String? {
+        val baos = ByteArrayOutputStream()
+        var prev = -1
+        while (true) {
+            val curr = input.read()
+            if (curr == -1) {
+                return if (baos.size() == 0) null else baos.toString("UTF-8")
+            }
+            if (prev == '\r'.code && curr == '\n'.code) {
+                val bytes = baos.toByteArray()
+                return String(bytes, 0, bytes.size - 1, Charsets.UTF_8)
+            }
+            baos.write(curr)
+            prev = curr
+        }
+    }
+
+    private fun handleTunnelClient(client: Socket) {
+        try {
+            client.soTimeout = 30000
+            client.tcpNoDelay = true
+            val clientIn = client.getInputStream()
+            val clientOut = client.getOutputStream()
+
+            val requestLine = readLineBytes(clientIn) ?: run {
+                client.close()
+                return
+            }
+
+            val parts = requestLine.split(" ")
+            if (parts.size < 3) {
+                client.close()
+                return
+            }
+
+            val method = parts[0].uppercase()
+            val target = parts[1]
+
+            if (method == "CONNECT") {
+                // 나머지 프록시 헤더 소비
+                while (true) {
+                    val line = readLineBytes(clientIn) ?: break
+                    if (line.isEmpty()) break
+                }
+
+                val hostPort = target.split(":")
+                val host = hostPort[0]
+                val port = hostPort.getOrNull(1)?.toIntOrNull() ?: 443
+
+                if (isBlockedDomain(host)) {
+                    clientOut.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n".toByteArray())
+                    clientOut.flush()
+                    client.close()
+                    return
+                }
+
+                val addresses = resolveHostWithDoH(host)
+                val remote = Socket()
+                remote.tcpNoDelay = true
+                remote.connect(InetSocketAddress(addresses[0], port), 12000)
+
+                clientOut.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray())
+                clientOut.flush()
+
+                bridgeStreams(client, remote)
+            } else {
+                // 일반 HTTP 요청 처리
+                val headerLines = mutableListOf<String>()
+                var hostHeader = ""
+                while (true) {
+                    val line = readLineBytes(clientIn) ?: break
+                    if (line.isEmpty()) break
+                    if (line.startsWith("Host:", ignoreCase = true)) {
+                        hostHeader = line.substringAfter(":").trim()
+                    }
+                    if (!line.startsWith("Proxy-", ignoreCase = true)) {
+                        headerLines.add(line)
+                    }
+                }
+
+                val cleanHost = hostHeader.substringBefore(":")
+                val port = if (hostHeader.contains(":")) hostHeader.substringAfter(":").toIntOrNull() ?: 80 else 80
+
+                if (cleanHost.isEmpty() || isBlockedDomain(cleanHost)) {
+                    client.close()
+                    return
+                }
+
+                val path = if (target.startsWith("http://")) {
+                    val withoutScheme = target.removePrefix("http://")
+                    val slashIdx = withoutScheme.indexOf('/')
+                    if (slashIdx >= 0) withoutScheme.substring(slashIdx) else "/"
+                } else {
+                    target
+                }
+
+                val addresses = resolveHostWithDoH(cleanHost)
+                val remote = Socket()
+                remote.tcpNoDelay = true
+                remote.connect(InetSocketAddress(addresses[0], port), 12000)
+
+                val remoteOut = remote.getOutputStream()
+                val rebuilt = StringBuilder("$method $path ${parts[2]}\r\n")
+                for (h in headerLines) {
+                    rebuilt.append(h).append("\r\n")
+                }
+                rebuilt.append("\r\n")
+                remoteOut.write(rebuilt.toString().toByteArray(Charsets.UTF_8))
+                remoteOut.flush()
+
+                bridgeStreams(client, remote)
+            }
+        } catch (e: Exception) {
+            try { client.close() } catch (_: Exception) {}
+        }
+    }
+
+    private fun bridgeStreams(client: Socket, remote: Socket) {
+        val cIn = client.getInputStream()
+        val cOut = client.getOutputStream()
+        val rIn = remote.getInputStream()
+        val rOut = remote.getOutputStream()
+
+        val upTask = proxyExecutor.submit {
+            pipeBytes(cIn, rOut)
+            try { remote.shutdownOutput() } catch (_: Exception) {}
+        }
+        pipeBytes(rIn, cOut)
+        try { client.shutdownOutput() } catch (_: Exception) {}
+        try { upTask.get(2, TimeUnit.SECONDS) } catch (_: Exception) {}
+        try { remote.close() } catch (_: Exception) {}
+        try { client.close() } catch (_: Exception) {}
+    }
+
+    private fun pipeBytes(input: InputStream, output: OutputStream) {
+        val buffer = ByteArray(16384)
+        try {
+            while (true) {
+                val read = input.read(buffer)
+                if (read == -1) break
+                output.write(buffer, 0, read)
+                output.flush()
+            }
+        } catch (_: Exception) {
+        }
     }
 
     private fun highlightTab(selectedButton: Button) {
@@ -361,11 +554,6 @@ class MainActivity : AppCompatActivity() {
             .replace("; wv", "")
             .replace(Regex("Version/\\d+\\.\\d+\\s+"), "")
 
-        val chromeMatch = Regex("Chrome/(\\d+)").find(cleanUa)
-        if (chromeMatch != null) {
-            chromeMajorVersion = chromeMatch.groupValues[1]
-        }
-
         webView.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
@@ -402,118 +590,6 @@ class MainActivity : AppCompatActivity() {
                 return false
             }
 
-            override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
-                val uri = request?.url ?: return null
-                val scheme = uri.scheme?.lowercase() ?: return null
-                if (scheme != "http" && scheme != "https") return null
-
-                val host = uri.host ?: return null
-                if (isBlockedDomain(host)) {
-                    return WebResourceResponse("text/plain", "utf-8", 200, "OK", emptyMap(), ByteArrayInputStream(ByteArray(0)))
-                }
-
-                // tvmon1.com 자체는 네이티브 Chromium 엔진으로 직접 처리 (속도/세션 최적화)
-                // 외부 스트리밍 플레이어(bunny-video 등) 및 외부 썸네일 CDN만 DoH + 크롬 브라우저 헤더로 처리
-                if (host.contains("tvmon") && !useDoHForMainSite) {
-                    return null
-                }
-
-                if (!request.method.equals("GET", ignoreCase = true)) {
-                    return null
-                }
-
-                val urlStr = uri.toString()
-                return try {
-                    val reqBuilder = Request.Builder().url(urlStr).get()
-                    var existingReferer: String? = null
-                    var existingAccept: String? = null
-
-                    request.requestHeaders?.forEach { (key, value) ->
-                        val lowerKey = key.lowercase()
-                        if (lowerKey == "referer") existingReferer = value
-                        if (lowerKey == "accept") existingAccept = value
-                        if (lowerKey != "accept-encoding" &&
-                            lowerKey != "host" &&
-                            lowerKey != "connection" &&
-                            lowerKey != "content-length" &&
-                            lowerKey != "x-requested-with" &&
-                            lowerKey != "user-agent" &&
-                            lowerKey != "referer") {
-                            reqBuilder.header(key, value)
-                        }
-                    }
-
-                    val isEmbedDoc = urlStr.contains("/v/") || urlStr.contains("/embed/") ||
-                            (existingAccept?.contains("text/html") == true)
-
-                    // Cloudflare WAF 통과를 위한 크롬 브라우저 표준 보안 헤더 부착
-                    reqBuilder.header("User-Agent", cleanUa)
-                    reqBuilder.header("Accept-Language", "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7")
-                    reqBuilder.header("Sec-CH-UA", "\"Chromium\";v=\"$chromeMajorVersion\", \"Google Chrome\";v=\"$chromeMajorVersion\", \"Not_A Brand\";v=\"24\"")
-                    reqBuilder.header("Sec-CH-UA-Mobile", "?1")
-                    reqBuilder.header("Sec-CH-UA-Platform", "\"Android\"")
-
-                    if (isEmbedDoc) {
-                        reqBuilder.header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8")
-                        reqBuilder.header("Sec-Fetch-Dest", "iframe")
-                        reqBuilder.header("Sec-Fetch-Mode", "navigate")
-                        reqBuilder.header("Sec-Fetch-Site", "cross-site")
-                        reqBuilder.header("Upgrade-Insecure-Requests", "1")
-                        reqBuilder.header("Referer", baseUrl)
-                    } else {
-                        reqBuilder.header("Accept", existingAccept ?: "*/*")
-                        reqBuilder.header("Sec-Fetch-Dest", "empty")
-                        reqBuilder.header("Sec-Fetch-Mode", "cors")
-                        reqBuilder.header("Sec-Fetch-Site", "same-origin")
-                        reqBuilder.header("Referer", existingReferer ?: "https://$host/")
-                    }
-
-                    val cookies = CookieManager.getInstance().getCookie(urlStr)
-                    if (!cookies.isNullOrEmpty()) {
-                        reqBuilder.header("Cookie", cookies)
-                    }
-
-                    val response = okHttpClient.newCall(reqBuilder.build()).execute()
-
-                    response.headers("Set-Cookie").forEach { setCookie ->
-                        CookieManager.getInstance().setCookie(urlStr, setCookie)
-                    }
-
-                    val body = response.body ?: return null
-                    val mediaType = body.contentType()
-                    val mimeType = if (mediaType != null) "${mediaType.type}/${mediaType.subtype}" else guessMimeType(urlStr)
-                    val isTextType = mimeType.startsWith("text/") ||
-                            mimeType.contains("javascript") ||
-                            mimeType.contains("json") ||
-                            mimeType.contains("xml") ||
-                            mimeType.contains("mpegurl")
-                    val encoding = mediaType?.charset()?.name() ?: if (isTextType) "UTF-8" else null
-
-                    val respHeaders = mutableMapOf<String, String>()
-                    for (i in 0 until response.headers.size) {
-                        val name = response.headers.name(i)
-                        val lowerName = name.lowercase()
-                        if (lowerName != "content-encoding" &&
-                            lowerName != "content-length" &&
-                            lowerName != "transfer-encoding" &&
-                            lowerName != "x-frame-options" &&
-                            lowerName != "content-security-policy") {
-                            respHeaders[name] = response.headers.value(i)
-                        }
-                    }
-                    if (!respHeaders.keys.any { it.equals("Access-Control-Allow-Origin", ignoreCase = true) }) {
-                        respHeaders["Access-Control-Allow-Origin"] = "*"
-                    }
-
-                    val statusCode = response.code
-                    val reasonPhrase = response.message.ifBlank { getDefaultReasonPhrase(statusCode) }
-
-                    WebResourceResponse(mimeType, encoding, statusCode, reasonPhrase, respHeaders, body.byteStream())
-                } catch (e: Exception) {
-                    null
-                }
-            }
-
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 progressBar.visibility = View.VISIBLE
                 view?.alpha = 0f
@@ -539,14 +615,6 @@ class MainActivity : AppCompatActivity() {
                     pendingCategoryName = null
                     pendingCategoryKeywords = null
                     navigateToCategory(catName, catKeys)
-                }
-            }
-
-            override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
-                val host = request?.url?.host ?: ""
-                if (request?.isForMainFrame == true && host.contains("tvmon") && !useDoHForMainSite) {
-                    useDoHForMainSite = true
-                    view?.reload()
                 }
             }
 
@@ -597,32 +665,6 @@ class MainActivity : AppCompatActivity() {
                 requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             }
         }
-    }
-
-    private fun guessMimeType(url: String): String {
-        val lower = url.substringBefore('?').lowercase()
-        return when {
-            lower.endsWith(".m3u8") -> "application/vnd.apple.mpegurl"
-            lower.endsWith(".ts") -> "video/mp2t"
-            lower.endsWith(".mp4") -> "video/mp4"
-            lower.endsWith(".js") -> "application/javascript"
-            lower.endsWith(".css") -> "text/css"
-            lower.endsWith(".webp") -> "image/webp"
-            lower.endsWith(".jpg") || lower.endsWith(".jpeg") -> "image/jpeg"
-            lower.endsWith(".png") -> "image/png"
-            else -> "text/html"
-        }
-    }
-
-    private fun getDefaultReasonPhrase(code: Int): String = when (code) {
-        200 -> "OK"
-        206 -> "Partial Content"
-        301 -> "Moved Permanently"
-        302 -> "Found"
-        304 -> "Not Modified"
-        403 -> "Forbidden"
-        404 -> "Not Found"
-        else -> "OK"
     }
 
     private fun isBlockedDomain(host: String): Boolean {
@@ -709,6 +751,13 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         webView.onResume()
+    }
+
+    override fun onDestroy() {
+        isProxyRunning = false
+        try { localProxyServer?.close() } catch (_: Exception) {}
+        proxyExecutor.shutdownNow()
+        super.onDestroy()
     }
 
     private fun setupBackNavigation() {
