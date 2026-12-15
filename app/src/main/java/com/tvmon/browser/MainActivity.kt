@@ -19,6 +19,7 @@ import android.widget.ProgressBar
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.webkit.WebSettingsCompat
+import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
@@ -55,7 +56,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var cleanUa: String
     private lateinit var okHttpClient: OkHttpClient
 
-    // 순수 외부 광고 네트워크 도메인 차단 목록
+    // 홈으로 복귀 후 이동할 대기 카테고리 정보
+    private var pendingCategoryName: String? = null
+    private var pendingCategoryKeywords: List<String>? = null
+
     private val blockedHosts = hashSetOf(
         "doubleclick.net", "googlesyndication.com", "googleadservices.com",
         "adnxs.com", "popads.net", "popcash.net", "exoclick.com",
@@ -65,7 +69,7 @@ class MainActivity : AppCompatActivity() {
         "mc.yandex.ru", "criteo.com"
     )
 
-    // 상단 헤더 숨김 + 가로형 배너 및 배너 그리드 빈 칸 완전 접기 + 하단 바(검색만 유지)
+    // HTML 파싱 시작 전(DocumentStart)부터 즉시 적용되는 광고·헤더·하단바 제거 스크립트
     private val instantCleanJs = """
         (function() {
             window.open = function() { return null; };
@@ -89,12 +93,15 @@ class MainActivity : AppCompatActivity() {
                     a.style.setProperty('display', 'none', 'important');
                 }
 
-                // 배너를 담고 있는 그리드 칸(div/li)까지 함께 숨겨 빈 공백 제거
+                // 배너를 감싸는 그리드 셀만 숨기고 'hadBanner' 표시 (본문 컨테이너 오인 숨김 방지)
                 const cell = (a || img).parentElement;
                 if (cell && (cell.tagName === 'DIV' || cell.tagName === 'LI')) {
                     const txt = (cell.innerText || '').trim();
                     if (txt.length < 15 && !cell.querySelector('video') && !cell.querySelector('iframe') && !cell.querySelector('input')) {
                         cell.style.setProperty('display', 'none', 'important');
+                        if (cell.parentElement) {
+                            cell.parentElement.dataset.hadBanner = '1';
+                        }
                     }
                 }
             }
@@ -122,8 +129,7 @@ class MainActivity : AppCompatActivity() {
                     }
                 });
 
-                // 2. 도박/홍보 배너 감지 (가로/세로 비율 >= 2.15인 가로형 배너, GIF, 광고 키워드)
-                // (참고: 드라마/영화 포스터는 세로형 ~0.7, 회차 썸네일은 16:9 = 1.77이므로 영향 없음)
+                // 2. 도박/홍보 배너 감지 (GIF, 광고 키워드, 외부 링크, 가로/세로 비율 >= 2.15)
                 document.querySelectorAll('img').forEach(img => {
                     if (img.closest('video') || img.dataset.bannerChecked === '1') return;
                     const src = (img.src || '').toLowerCase();
@@ -156,15 +162,12 @@ class MainActivity : AppCompatActivity() {
                     }
                 });
 
-                // 3. 배너가 사라진 뒤 남은 빈 상단 박스 접기
-                document.querySelectorAll('div, ul, section').forEach(box => {
-                    if (box.querySelector('video') || box.querySelector('iframe') || box.querySelector('input') || box.querySelector('svg')) return;
-                    const rect = box.getBoundingClientRect();
-                    if (rect.height > 40 && rect.height < 650 && (box.innerText || '').trim().length === 0) {
-                        const visibleImgs = Array.from(box.querySelectorAll('img')).filter(i => i.offsetParent !== null && i.offsetHeight > 10);
-                        if (visibleImgs.length === 0) {
-                            box.style.setProperty('display', 'none', 'important');
-                        }
+                // 3. 실제 배너가 들어있던 그리드(hadBanner === '1')가 비었을 때만 접기
+                document.querySelectorAll('[data-had-banner="1"]').forEach(box => {
+                    if (box.querySelector('video') || box.querySelector('iframe') || box.querySelector('input')) return;
+                    const visibleChildren = Array.from(box.children).filter(c => c.style.display !== 'none' && c.offsetHeight > 10);
+                    if (visibleChildren.length === 0) {
+                        box.style.setProperty('display', 'none', 'important');
                     }
                 });
 
@@ -199,7 +202,7 @@ class MainActivity : AppCompatActivity() {
                     timer = setTimeout(function() {
                         timer = null;
                         applyClean();
-                    }, 200);
+                    }, 150);
                 });
                 observer.observe(document.documentElement, { childList: true, subtree: true });
             } else {
@@ -234,10 +237,9 @@ class MainActivity : AppCompatActivity() {
         setupButtons()
         setupBackNavigation()
 
-        webView.loadUrl(baseUrl, mapOf("Referer" to baseUrl))
+        loadUrlWithoutFlash(baseUrl)
     }
 
-    // 휴대폰 프라이빗 DNS 설정 없이 앱 자체에서 Cloudflare DoH(1.1.1.1)로 통신하는 네트워크 클라이언트
     @SuppressLint("CustomX509TrustManager", "TrustAllX509TrustManager")
     private fun initDoHClient() {
         val trustAllCerts = arrayOf<TrustManager>(object : X509TrustManager {
@@ -283,6 +285,18 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // View.VISIBLE 상태를 유지한 채 alpha=0f로 가려 렌더링/로딩을 멈추지 않고 배너 깜빡임만 차단
+    private fun loadUrlWithoutFlash(url: String) {
+        webView.alpha = 0f
+        webView.loadUrl(url, mapOf("Referer" to baseUrl))
+        webView.postDelayed({
+            if (webView.alpha < 1f) {
+                webView.evaluateJavascript(instantCleanJs, null)
+                webView.alpha = 1f
+            }
+        }, 700)
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     private fun setupWebView() {
         webView.setLayerType(View.LAYER_TYPE_HARDWARE, null)
@@ -293,6 +307,11 @@ class MainActivity : AppCompatActivity() {
 
         if (WebViewFeature.isFeatureSupported(WebViewFeature.REQUESTED_WITH_HEADER_ALLOW_LIST)) {
             WebSettingsCompat.setRequestedWithHeaderOriginAllowList(webView.settings, emptySet())
+        }
+
+        // HTML 파싱 시작 전(0ms)에 즉시 차단 스크립트를 주입하여 첫 프레임 배너 노출 차단
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            WebViewCompat.addDocumentStartJavaScript(webView, instantCleanJs, setOf("*"))
         }
 
         cleanUa = WebSettings.getDefaultUserAgent(this)
@@ -335,7 +354,6 @@ class MainActivity : AppCompatActivity() {
                 return false
             }
 
-            // 모든 GET 요청을 내장 DoH(1.1.1.1) + Referer 보장 클라이언트로 처리하여 차단 우회
             override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
                 val uri = request?.url ?: return null
                 val scheme = uri.scheme?.lowercase() ?: return null
@@ -356,10 +374,16 @@ class MainActivity : AppCompatActivity() {
                     var hasReferer = false
                     var hasUserAgent = false
 
+                    // Accept-Encoding / Content-Length / X-Requested-With 제외하고 전달해야 OkHttp가 정상 압축 해제함
                     request.requestHeaders?.forEach { (key, value) ->
-                        if (key.equals("Referer", ignoreCase = true)) hasReferer = true
-                        if (key.equals("User-Agent", ignoreCase = true)) hasUserAgent = true
-                        if (!key.equals("X-Requested-With", ignoreCase = true)) {
+                        val lowerKey = key.lowercase()
+                        if (lowerKey == "referer") hasReferer = true
+                        if (lowerKey == "user-agent") hasUserAgent = true
+                        if (lowerKey != "accept-encoding" &&
+                            lowerKey != "host" &&
+                            lowerKey != "connection" &&
+                            lowerKey != "content-length" &&
+                            lowerKey != "x-requested-with") {
                             reqBuilder.header(key, value)
                         }
                     }
@@ -381,15 +405,24 @@ class MainActivity : AppCompatActivity() {
                     val body = response.body ?: return null
                     val mediaType = body.contentType()
                     val mimeType = if (mediaType != null) "${mediaType.type}/${mediaType.subtype}" else guessMimeType(urlStr)
-                    val encoding = mediaType?.charset()?.name()
+                    val isTextType = mimeType.startsWith("text/") ||
+                            mimeType.contains("javascript") ||
+                            mimeType.contains("json") ||
+                            mimeType.contains("xml") ||
+                            mimeType.contains("mpegurl")
+                    val encoding = mediaType?.charset()?.name() ?: if (isTextType) "UTF-8" else null
 
+                    // 압축 해제 후 원본 Content-Encoding / Content-Length가 남으면 WebView가 스트림을 자르므로 반드시 제거
                     val respHeaders = mutableMapOf<String, String>()
                     for (i in 0 until response.headers.size) {
                         val name = response.headers.name(i)
-                        val value = response.headers.value(i)
-                        if (!name.equals("X-Frame-Options", ignoreCase = true) &&
-                            !name.equals("Content-Security-Policy", ignoreCase = true)) {
-                            respHeaders[name] = value
+                        val lowerName = name.lowercase()
+                        if (lowerName != "content-encoding" &&
+                            lowerName != "content-length" &&
+                            lowerName != "transfer-encoding" &&
+                            lowerName != "x-frame-options" &&
+                            lowerName != "content-security-policy") {
+                            respHeaders[name] = response.headers.value(i)
                         }
                     }
                     if (!respHeaders.keys.any { it.equals("Access-Control-Allow-Origin", ignoreCase = true) }) {
@@ -407,16 +440,31 @@ class MainActivity : AppCompatActivity() {
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 progressBar.visibility = View.VISIBLE
+                view?.alpha = 0f
             }
 
             override fun onPageCommitVisible(view: WebView?, url: String?) {
                 super.onPageCommitVisible(view, url)
                 view?.evaluateJavascript(instantCleanJs, null)
+                view?.postDelayed({
+                    view.evaluateJavascript(instantCleanJs, null)
+                    view.alpha = 1f
+                }, 150)
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 progressBar.visibility = View.GONE
                 view?.evaluateJavascript(instantCleanJs, null)
+                view?.alpha = 1f
+
+                // 홈 복귀 후 대기 중이던 카테고리 메뉴가 있으면 즉시 이동
+                val catName = pendingCategoryName
+                val catKeys = pendingCategoryKeywords
+                if (catName != null && catKeys != null) {
+                    pendingCategoryName = null
+                    pendingCategoryKeywords = null
+                    navigateToCategory(catName, catKeys)
+                }
             }
 
             @SuppressLint("WebViewClientOnReceivedSslError")
@@ -525,28 +573,22 @@ class MainActivity : AppCompatActivity() {
 
         webView.evaluateJavascript(script) { rawResult ->
             val targetUrl = rawResult?.trim('"') ?: ""
-            val headers = mapOf("Referer" to baseUrl)
             if (targetUrl.startsWith("http")) {
-                webView.loadUrl(targetUrl, headers)
+                loadUrlWithoutFlash(targetUrl)
             } else {
-                webView.loadUrl(baseUrl, headers)
-                webView.postDelayed({
-                    webView.evaluateJavascript(script) { retryResult ->
-                        val retryUrl = retryResult?.trim('"') ?: ""
-                        if (retryUrl.startsWith("http")) {
-                            webView.loadUrl(retryUrl, headers)
-                        }
-                    }
-                }, 1500)
+                pendingCategoryName = categoryName
+                pendingCategoryKeywords = fallbackKeywords
+                loadUrlWithoutFlash(baseUrl)
             }
         }
     }
 
     private fun setupButtons() {
-        val headers = mapOf("Referer" to baseUrl)
         btnHome.setOnClickListener {
+            pendingCategoryName = null
+            pendingCategoryKeywords = null
             highlightTab(btnHome)
-            webView.loadUrl(baseUrl, headers)
+            loadUrlWithoutFlash(baseUrl)
         }
         btnMovie.setOnClickListener {
             highlightTab(btnMovie)
