@@ -21,18 +21,17 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import okhttp3.CipherSuite
+import okhttp3.ConnectionSpec
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
+import okhttp3.TlsVersion
 import okhttp3.dnsoverhttps.DnsOverHttps
 import java.io.ByteArrayInputStream
 import java.net.InetAddress
-import java.security.SecureRandom
-import java.security.cert.X509Certificate
 import java.util.concurrent.TimeUnit
-import javax.net.ssl.SSLContext
-import javax.net.ssl.TrustManager
-import javax.net.ssl.X509TrustManager
 
 class MainActivity : AppCompatActivity() {
 
@@ -54,9 +53,10 @@ class MainActivity : AppCompatActivity() {
 
     private val baseUrl = "https://tvmon1.com/"
     private lateinit var cleanUa: String
+    private var chromeMajorVersion = "126"
     private lateinit var okHttpClient: OkHttpClient
+    private var useDoHForMainSite = false
 
-    // 홈으로 복귀 후 이동할 대기 카테고리 정보
     private var pendingCategoryName: String? = null
     private var pendingCategoryKeywords: List<String>? = null
 
@@ -69,7 +69,7 @@ class MainActivity : AppCompatActivity() {
         "mc.yandex.ru", "criteo.com"
     )
 
-    // HTML 파싱 시작 전(DocumentStart)부터 즉시 적용되는 광고·헤더·하단바 제거 스크립트
+    // 상단 헤더 숨김 + 홈/시청페이지 모든 배너 광고 제거 + 하단 바(검색만 유지)
     private val instantCleanJs = """
         (function() {
             window.open = function() { return null; };
@@ -77,27 +77,27 @@ class MainActivity : AppCompatActivity() {
             const css = `
                 header, nav, .header, #header, .navbar, .top-bar, .gnb,
                 iframe[src*="doubleclick"], iframe[src*="googlesyndication"],
-                .banner, #banner, .ad-banner, .top-banner, .bottom-banner,
+                .banner, #banner, .ad-banner, .top-banner, .bottom-banner, .mid-banner,
                 .popup, #popup, .layer-popup, .sponsor, #sponsor,
+                a[rel*="nofollow"], a[rel*="sponsored"],
                 img[src*=".gif"] {
                     display: none !important;
                 }
             `;
 
-            function hideBannerAndCell(img) {
-                if (!img || img.closest('video')) return;
-                img.style.setProperty('display', 'none', 'important');
+            function hideBannerAndCell(el) {
+                if (!el || el.closest('video') || el.closest('iframe')) return;
+                el.style.setProperty('display', 'none', 'important');
 
-                const a = img.closest('a');
-                if (a && !a.querySelector('video') && (a.innerText || '').trim().length < 15) {
+                const a = el.tagName === 'A' ? el : el.closest('a');
+                if (a && !a.querySelector('video') && (a.innerText || '').trim().length < 20) {
                     a.style.setProperty('display', 'none', 'important');
                 }
 
-                // 배너를 감싸는 그리드 셀만 숨기고 'hadBanner' 표시 (본문 컨테이너 오인 숨김 방지)
-                const cell = (a || img).parentElement;
+                const cell = (a || el).parentElement;
                 if (cell && (cell.tagName === 'DIV' || cell.tagName === 'LI')) {
                     const txt = (cell.innerText || '').trim();
-                    if (txt.length < 15 && !cell.querySelector('video') && !cell.querySelector('iframe') && !cell.querySelector('input')) {
+                    if (txt.length < 20 && !cell.querySelector('video') && !cell.querySelector('iframe') && !cell.querySelector('input')) {
                         cell.style.setProperty('display', 'none', 'important');
                         if (cell.parentElement) {
                             cell.parentElement.dataset.hadBanner = '1';
@@ -129,19 +129,44 @@ class MainActivity : AppCompatActivity() {
                     }
                 });
 
-                // 2. 도박/홍보 배너 감지 (GIF, 광고 키워드, 외부 링크, 가로/세로 비율 >= 2.15)
+                // 2. 시청 페이지(플레이어 ~ 전체회차 사이)의 배너 영역 감지
+                const hasPlayer = document.querySelector('iframe[src*="bunny"], iframe[src*="player"], video') !== null;
+                let episodeHeaderTop = 99999;
+                if (hasPlayer) {
+                    document.querySelectorAll('h1, h2, h3, h4, div, span, p').forEach(el => {
+                        const t = (el.innerText || '').trim();
+                        if (t === '전체회차' || t.startsWith('전체회차')) {
+                            const top = el.getBoundingClientRect().top + window.scrollY;
+                            if (top > 100 && top < episodeHeaderTop) {
+                                episodeHeaderTop = top;
+                            }
+                        }
+                    });
+                }
+
+                // 3. 모든 배너 이미지 감지 (가로형 비율 >= 1.92, GIF, 외부 링크, 시청 페이지 플레이어 하단 배너)
                 document.querySelectorAll('img').forEach(img => {
                     if (img.closest('video') || img.dataset.bannerChecked === '1') return;
                     const src = (img.src || '').toLowerCase();
                     const alt = (img.alt || '').toLowerCase();
                     const a = img.closest('a');
                     const href = a ? (a.href || '').toLowerCase() : '';
+                    const onclick = a ? (a.getAttribute('onclick') || '').toLowerCase() : '';
 
                     const isGif = src.includes('.gif');
-                    const isAdKeyword = /(banner|sponsor|casino|bet|slot|promo|partner|\/ad\/|_ad|ad_)/.test(src + ' ' + alt + ' ' + href);
-                    const isExternalLink = a && href.startsWith('http') && !href.includes('tvmon') && !href.includes('tmdb');
+                    const isAdKeyword = /(banner|sponsor|casino|bet|slot|promo|partner|\/ad\/|_ad|ad_|\/go\/)/.test(src + ' ' + alt + ' ' + href + ' ' + onclick);
+                    const isExternalOrPopup = a && (
+                        a.target === '_blank' ||
+                        onclick.includes('open') ||
+                        onclick.includes('http') ||
+                        (href.startsWith('http') && !href.includes('tvmon') && !href.includes('tmdb'))
+                    );
 
-                    if (isGif || isAdKeyword || isExternalLink) {
+                    // 시청 페이지에서 '전체회차' 목록보다 위쪽에 있는 120px 이상 이미지는 모두 배너 광고
+                    const imgTop = img.getBoundingClientRect().top + window.scrollY;
+                    const isWatchPageMidBanner = hasPlayer && imgTop > 0 && imgTop < episodeHeaderTop && (img.offsetWidth > 120 || img.naturalWidth > 120);
+
+                    if (isGif || isAdKeyword || isExternalOrPopup || isWatchPageMidBanner) {
                         img.dataset.bannerChecked = '1';
                         hideBannerAndCell(img);
                         return;
@@ -149,20 +174,33 @@ class MainActivity : AppCompatActivity() {
 
                     if (img.complete && img.naturalWidth > 120 && img.naturalHeight > 20) {
                         img.dataset.bannerChecked = '1';
-                        if (img.naturalWidth / img.naturalHeight >= 2.15) {
+                        if (img.naturalWidth / img.naturalHeight >= 1.92) {
                             hideBannerAndCell(img);
                         }
                     } else if (!img.complete) {
                         img.addEventListener('load', function() {
                             img.dataset.bannerChecked = '1';
-                            if (img.naturalWidth > 120 && img.naturalHeight > 20 && (img.naturalWidth / img.naturalHeight >= 2.15)) {
+                            if (img.naturalWidth > 120 && img.naturalHeight > 20 && (img.naturalWidth / img.naturalHeight >= 1.92)) {
                                 hideBannerAndCell(img);
                             }
                         }, { once: true });
                     }
                 });
 
-                // 3. 실제 배너가 들어있던 그리드(hadBanner === '1')가 비었을 때만 접기
+                // 4. CSS background-image로 된 배너 박스 숨김
+                document.querySelectorAll('a[style*="background"], div[style*="background"]').forEach(el => {
+                    if (el.dataset.bgChecked === '1' || el.querySelector('video') || el.querySelector('iframe')) return;
+                    const bg = (el.style.backgroundImage || '').toLowerCase();
+                    if (bg.includes('url(') && (el.innerText || '').trim().length < 15) {
+                        const rect = el.getBoundingClientRect();
+                        if (rect.width > 150 && rect.height > 30 && rect.height < 220) {
+                            el.dataset.bgChecked = '1';
+                            hideBannerAndCell(el);
+                        }
+                    }
+                });
+
+                // 5. 배너가 들어있던 그리드 박스 빈 공간 접기
                 document.querySelectorAll('[data-had-banner="1"]').forEach(box => {
                     if (box.querySelector('video') || box.querySelector('iframe') || box.querySelector('input')) return;
                     const visibleChildren = Array.from(box.children).filter(c => c.style.display !== 'none' && c.offsetHeight > 10);
@@ -171,7 +209,7 @@ class MainActivity : AppCompatActivity() {
                     }
                 });
 
-                // 4. 지연 로딩(Lazy-load) 썸네일 즉시 활성화
+                // 6. 지연 로딩(Lazy-load) 썸네일 즉시 활성화
                 document.querySelectorAll('img[data-src], img[data-original], img[data-lazy]').forEach(img => {
                     const realSrc = img.getAttribute('data-src') || img.getAttribute('data-original') || img.getAttribute('data-lazy');
                     if (realSrc && (!img.src || img.src.startsWith('data:') || img.src.includes('loading'))) {
@@ -179,7 +217,7 @@ class MainActivity : AppCompatActivity() {
                     }
                 });
 
-                // 5. 하단 고정 탭에서 '영화, 드라마, 애니, 예능, 뉴토끼' 숨기고 '검색'만 유지
+                // 7. 하단 고정 탭에서 '영화, 드라마, 애니, 예능, 뉴토끼' 숨기고 '검색'만 유지
                 const hideLabels = ['영화', '드라마', '애니', '예능', '뉴토끼'];
                 document.querySelectorAll('a, button, li').forEach(el => {
                     if (el.dataset.navChecked === '1') return;
@@ -232,7 +270,7 @@ class MainActivity : AppCompatActivity() {
 
         highlightTab(btnHome)
 
-        initDoHClient()
+        initBrowserGradeDoHClient()
         setupWebView()
         setupButtons()
         setupBackNavigation()
@@ -240,21 +278,28 @@ class MainActivity : AppCompatActivity() {
         loadUrlWithoutFlash(baseUrl)
     }
 
-    @SuppressLint("CustomX509TrustManager", "TrustAllX509TrustManager")
-    private fun initDoHClient() {
-        val trustAllCerts = arrayOf<TrustManager>(object : X509TrustManager {
-            override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
-            override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
-            override fun getAcceptedIssuers(): Array<X509Certificate> = arrayOf()
-        })
-        val sslContext = SSLContext.getInstance("TLS")
-        sslContext.init(null, trustAllCerts, SecureRandom())
+    // 안드로이드 기본 BoringSSL(Conscrypt)과 크롬 TLS 1.3/1.2 암호화 순서를 유지한 DoH 클라이언트
+    private fun initBrowserGradeDoHClient() {
+        val chromeTlsSpec = ConnectionSpec.Builder(ConnectionSpec.MODERN_TLS)
+            .tlsVersions(TlsVersion.TLS_1_3, TlsVersion.TLS_1_2)
+            .cipherSuites(
+                CipherSuite.TLS_AES_128_GCM_SHA256,
+                CipherSuite.TLS_AES_256_GCM_SHA384,
+                CipherSuite.TLS_CHACHA20_POLY1305_SHA256,
+                CipherSuite.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+                CipherSuite.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+                CipherSuite.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+                CipherSuite.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+                CipherSuite.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+                CipherSuite.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+            )
+            .build()
 
         val bootstrapClient = OkHttpClient.Builder()
-            .sslSocketFactory(sslContext.socketFactory, trustAllCerts[0] as X509TrustManager)
-            .hostnameVerifier { _, _ -> true }
+            .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
+            .connectionSpecs(listOf(chromeTlsSpec, ConnectionSpec.CLEARTEXT))
             .connectTimeout(12, TimeUnit.SECONDS)
-            .readTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(25, TimeUnit.SECONDS)
             .build()
 
         val dohDns = DnsOverHttps.Builder()
@@ -285,7 +330,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // View.VISIBLE 상태를 유지한 채 alpha=0f로 가려 렌더링/로딩을 멈추지 않고 배너 깜빡임만 차단
     private fun loadUrlWithoutFlash(url: String) {
         webView.alpha = 0f
         webView.loadUrl(url, mapOf("Referer" to baseUrl))
@@ -294,7 +338,7 @@ class MainActivity : AppCompatActivity() {
                 webView.evaluateJavascript(instantCleanJs, null)
                 webView.alpha = 1f
             }
-        }, 700)
+        }, 650)
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -309,7 +353,6 @@ class MainActivity : AppCompatActivity() {
             WebSettingsCompat.setRequestedWithHeaderOriginAllowList(webView.settings, emptySet())
         }
 
-        // HTML 파싱 시작 전(0ms)에 즉시 차단 스크립트를 주입하여 첫 프레임 배너 노출 차단
         if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
             WebViewCompat.addDocumentStartJavaScript(webView, instantCleanJs, setOf("*"))
         }
@@ -317,6 +360,11 @@ class MainActivity : AppCompatActivity() {
         cleanUa = WebSettings.getDefaultUserAgent(this)
             .replace("; wv", "")
             .replace(Regex("Version/\\d+\\.\\d+\\s+"), "")
+
+        val chromeMatch = Regex("Chrome/(\\d+)").find(cleanUa)
+        if (chromeMatch != null) {
+            chromeMajorVersion = chromeMatch.groupValues[1]
+        }
 
         webView.settings.apply {
             javaScriptEnabled = true
@@ -364,6 +412,12 @@ class MainActivity : AppCompatActivity() {
                     return WebResourceResponse("text/plain", "utf-8", 200, "OK", emptyMap(), ByteArrayInputStream(ByteArray(0)))
                 }
 
+                // tvmon1.com 자체는 네이티브 Chromium 엔진으로 직접 처리 (속도/세션 최적화)
+                // 외부 스트리밍 플레이어(bunny-video 등) 및 외부 썸네일 CDN만 DoH + 크롬 브라우저 헤더로 처리
+                if (host.contains("tvmon") && !useDoHForMainSite) {
+                    return null
+                }
+
                 if (!request.method.equals("GET", ignoreCase = true)) {
                     return null
                 }
@@ -371,25 +425,48 @@ class MainActivity : AppCompatActivity() {
                 val urlStr = uri.toString()
                 return try {
                     val reqBuilder = Request.Builder().url(urlStr).get()
-                    var hasReferer = false
-                    var hasUserAgent = false
+                    var existingReferer: String? = null
+                    var existingAccept: String? = null
 
-                    // Accept-Encoding / Content-Length / X-Requested-With 제외하고 전달해야 OkHttp가 정상 압축 해제함
                     request.requestHeaders?.forEach { (key, value) ->
                         val lowerKey = key.lowercase()
-                        if (lowerKey == "referer") hasReferer = true
-                        if (lowerKey == "user-agent") hasUserAgent = true
+                        if (lowerKey == "referer") existingReferer = value
+                        if (lowerKey == "accept") existingAccept = value
                         if (lowerKey != "accept-encoding" &&
                             lowerKey != "host" &&
                             lowerKey != "connection" &&
                             lowerKey != "content-length" &&
-                            lowerKey != "x-requested-with") {
+                            lowerKey != "x-requested-with" &&
+                            lowerKey != "user-agent" &&
+                            lowerKey != "referer") {
                             reqBuilder.header(key, value)
                         }
                     }
 
-                    if (!hasUserAgent) reqBuilder.header("User-Agent", cleanUa)
-                    if (!hasReferer) reqBuilder.header("Referer", baseUrl)
+                    val isEmbedDoc = urlStr.contains("/v/") || urlStr.contains("/embed/") ||
+                            (existingAccept?.contains("text/html") == true)
+
+                    // Cloudflare WAF 통과를 위한 크롬 브라우저 표준 보안 헤더 부착
+                    reqBuilder.header("User-Agent", cleanUa)
+                    reqBuilder.header("Accept-Language", "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7")
+                    reqBuilder.header("Sec-CH-UA", "\"Chromium\";v=\"$chromeMajorVersion\", \"Google Chrome\";v=\"$chromeMajorVersion\", \"Not_A Brand\";v=\"24\"")
+                    reqBuilder.header("Sec-CH-UA-Mobile", "?1")
+                    reqBuilder.header("Sec-CH-UA-Platform", "\"Android\"")
+
+                    if (isEmbedDoc) {
+                        reqBuilder.header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8")
+                        reqBuilder.header("Sec-Fetch-Dest", "iframe")
+                        reqBuilder.header("Sec-Fetch-Mode", "navigate")
+                        reqBuilder.header("Sec-Fetch-Site", "cross-site")
+                        reqBuilder.header("Upgrade-Insecure-Requests", "1")
+                        reqBuilder.header("Referer", baseUrl)
+                    } else {
+                        reqBuilder.header("Accept", existingAccept ?: "*/*")
+                        reqBuilder.header("Sec-Fetch-Dest", "empty")
+                        reqBuilder.header("Sec-Fetch-Mode", "cors")
+                        reqBuilder.header("Sec-Fetch-Site", "same-origin")
+                        reqBuilder.header("Referer", existingReferer ?: "https://$host/")
+                    }
 
                     val cookies = CookieManager.getInstance().getCookie(urlStr)
                     if (!cookies.isNullOrEmpty()) {
@@ -412,7 +489,6 @@ class MainActivity : AppCompatActivity() {
                             mimeType.contains("mpegurl")
                     val encoding = mediaType?.charset()?.name() ?: if (isTextType) "UTF-8" else null
 
-                    // 압축 해제 후 원본 Content-Encoding / Content-Length가 남으면 WebView가 스트림을 자르므로 반드시 제거
                     val respHeaders = mutableMapOf<String, String>()
                     for (i in 0 until response.headers.size) {
                         val name = response.headers.name(i)
@@ -457,13 +533,20 @@ class MainActivity : AppCompatActivity() {
                 view?.evaluateJavascript(instantCleanJs, null)
                 view?.alpha = 1f
 
-                // 홈 복귀 후 대기 중이던 카테고리 메뉴가 있으면 즉시 이동
                 val catName = pendingCategoryName
                 val catKeys = pendingCategoryKeywords
                 if (catName != null && catKeys != null) {
                     pendingCategoryName = null
                     pendingCategoryKeywords = null
                     navigateToCategory(catName, catKeys)
+                }
+            }
+
+            override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
+                val host = request?.url?.host ?: ""
+                if (request?.isForMainFrame == true && host.contains("tvmon") && !useDoHForMainSite) {
+                    useDoHForMainSite = true
+                    view?.reload()
                 }
             }
 
