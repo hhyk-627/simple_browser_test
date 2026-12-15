@@ -29,6 +29,7 @@ import okhttp3.dnsoverhttps.DnsOverHttps
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
@@ -67,8 +68,8 @@ class MainActivity : AppCompatActivity() {
     @Volatile
     private var isProxyRunning = false
     private val proxyExecutor = Executors.newCachedThreadPool()
-    private lateinit var dohDns: DnsOverHttps
-    private val dnsCache = ConcurrentHashMap<String, List<InetAddress>>()
+    private val dohProviders = mutableListOf<DnsOverHttps>()
+    private val dnsCache = ConcurrentHashMap<String, List<Inet4Address>>()
 
     private val blockedHosts = hashSetOf(
         "doubleclick.net", "googlesyndication.com", "googleadservices.com",
@@ -79,7 +80,7 @@ class MainActivity : AppCompatActivity() {
         "mc.yandex.ru", "criteo.com"
     )
 
-    // 상단 헤더 숨김 + 모든 배너 광고 제거 + 회차 썸네일 지연 로딩 강제 활성화 + 하단 바(검색만 유지)
+    // 상단 헤더 숨김 + 모든 배너 광고 제거 + 회차 썸네일 활성화 + Referer 보정 + 하단 바(검색만 유지)
     private val instantCleanJs = """
         (function() {
             window.open = function() { return null; };
@@ -124,12 +125,19 @@ class MainActivity : AppCompatActivity() {
                     targetParent.appendChild(style);
                 }
 
-                // 1. 지연 로딩(Lazy-load) 썸네일 속성을 실제 src로 즉시 전환 (전체회차 썸네일 로딩 해결)
+                // 1. 플레이어 iframe과 썸네일에 현재 활성 도메인의 Referer가 정상 전달되도록 보정
+                document.querySelectorAll('iframe, img').forEach(el => {
+                    if (el.getAttribute('referrerpolicy') === 'no-referrer') {
+                        el.setAttribute('referrerpolicy', 'origin');
+                    }
+                });
+
+                // 2. 지연 로딩(Lazy-load) 썸네일 속성을 실제 src로 즉시 전환
                 const lazyAttrs = ['data-src', 'data-original', 'data-lazy', 'data-echo', 'data-url', 'data-img', 'data-thumb'];
                 document.querySelectorAll('img').forEach(img => {
                     for (const attr of lazyAttrs) {
-                        const val = img.getAttribute(attr);
-                        if (val && val.length > 4 && !val.startsWith('data:')) {
+                        const val = (img.getAttribute(attr) || '').trim();
+                        if (val && val.length > 4 && val !== 'null' && val !== 'undefined' && val !== 'none' && !val.startsWith('data:')) {
                             img.src = val;
                             img.removeAttribute(attr);
                             break;
@@ -137,7 +145,7 @@ class MainActivity : AppCompatActivity() {
                     }
                 });
 
-                // 2. 상단 햄버거 버튼 + TVMON 로고 + 로그인 줄 숨김
+                // 3. 상단 햄버거 버튼 + TVMON 로고 + 로그인 줄 숨김
                 document.querySelectorAll('header, nav, div').forEach(el => {
                     if (el.dataset.tvmonChecked === '1') return;
                     if (el.querySelector('video') || el.querySelector('iframe') || el.querySelector('input')) return;
@@ -151,7 +159,7 @@ class MainActivity : AppCompatActivity() {
                     }
                 });
 
-                // 3. 시청 페이지(플레이어 ~ 전체회차 사이)의 배너 영역 감지
+                // 4. 시청 페이지(플레이어 ~ 전체회차 사이)의 배너 영역 감지
                 const hasPlayer = document.querySelector('iframe[src*="bunny"], iframe[src*="player"], video') !== null;
                 let episodeHeaderTop = 99999;
                 if (hasPlayer) {
@@ -166,7 +174,7 @@ class MainActivity : AppCompatActivity() {
                     });
                 }
 
-                // 4. 배너 광고 이미지 감지 (지연 로딩 썸네일은 제외하고 실제 배너만 제거)
+                // 5. 배너 광고 이미지 감지
                 document.querySelectorAll('img').forEach(img => {
                     if (img.closest('video') || img.dataset.bannerChecked === '1') return;
                     const src = (img.src || '').toLowerCase();
@@ -175,7 +183,6 @@ class MainActivity : AppCompatActivity() {
                     const href = a ? (a.href || '').toLowerCase() : '';
                     const onclick = a ? (a.getAttribute('onclick') || '').toLowerCase() : '';
 
-                    // 회차/포스터 내부 링크는 배너 검사 제외
                     const isContentLink = href.includes('/watch') || href.includes('/view') || href.includes('/board') || href.includes('/movie') || href.includes('/drama') || href.includes('/ani');
                     if (isContentLink) {
                         img.dataset.bannerChecked = '1';
@@ -214,7 +221,7 @@ class MainActivity : AppCompatActivity() {
                     }
                 });
 
-                // 5. CSS background-image로 된 배너 박스 숨김
+                // 6. CSS background-image로 된 배너 박스 숨김
                 document.querySelectorAll('a[style*="background"], div[style*="background"]').forEach(el => {
                     if (el.dataset.bgChecked === '1' || el.querySelector('video') || el.querySelector('iframe')) return;
                     const bg = (el.style.backgroundImage || '').toLowerCase();
@@ -227,7 +234,7 @@ class MainActivity : AppCompatActivity() {
                     }
                 });
 
-                // 6. 배너가 들어있던 그리드 박스 빈 공간 접기
+                // 7. 배너가 들어있던 그리드 박스 빈 공간 접기
                 document.querySelectorAll('[data-had-banner="1"]').forEach(box => {
                     if (box.querySelector('video') || box.querySelector('iframe') || box.querySelector('input')) return;
                     const visibleChildren = Array.from(box.children).filter(c => c.style.display !== 'none' && c.offsetHeight > 10);
@@ -236,7 +243,7 @@ class MainActivity : AppCompatActivity() {
                     }
                 });
 
-                // 7. 하단 고정 탭에서 '영화, 드라마, 애니, 예능, 뉴토끼' 숨기고 '검색'만 유지
+                // 8. 하단 고정 탭에서 '영화, 드라마, 애니, 예능, 뉴토끼' 숨기고 '검색'만 유지
                 const hideLabels = ['영화', '드라마', '애니', '예능', '뉴토끼'];
                 document.querySelectorAll('a, button, li').forEach(el => {
                     if (el.dataset.navChecked === '1') return;
@@ -289,17 +296,15 @@ class MainActivity : AppCompatActivity() {
 
         highlightTab(btnHome)
 
-        initDoHResolver()
+        initMultiDoHResolvers()
         startLocalConnectTunnel()
         setupWebView()
         setupButtons()
         setupBackNavigation()
 
-        // WebView에 로컬 DoH TCP 터널 적용 후 첫 페이지 로드
         if (localProxyPort > 0 && WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
             val proxyConfig = ProxyConfig.Builder()
-                .addProxyRule("127.0.0.1:$localProxyPort")
-                .addDirect()
+                .addProxyRule("http://127.0.0.1:$localProxyPort")
                 .build()
             ProxyController.getInstance().setProxyOverride(
                 proxyConfig,
@@ -311,41 +316,105 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun initDoHResolver() {
+    // Cloudflare -> Google -> Quad9 3중 암호화 DNS(IPv4 전용) 초기화
+    private fun initMultiDoHResolvers() {
         val bootstrapClient = OkHttpClient.Builder()
-            .connectTimeout(10, TimeUnit.SECONDS)
-            .readTimeout(10, TimeUnit.SECONDS)
+            .connectTimeout(6, TimeUnit.SECONDS)
+            .readTimeout(6, TimeUnit.SECONDS)
             .build()
 
-        dohDns = DnsOverHttps.Builder()
-            .client(bootstrapClient)
-            .url("https://cloudflare-dns.com/dns-query".toHttpUrl())
-            .bootstrapDnsHosts(
-                InetAddress.getByName("1.1.1.1"),
-                InetAddress.getByName("1.0.0.1"),
-                InetAddress.getByName("8.8.8.8"),
-                InetAddress.getByName("8.8.4.4")
-            )
-            .build()
+        // 1순위: Cloudflare DoH
+        dohProviders.add(
+            DnsOverHttps.Builder()
+                .client(bootstrapClient)
+                .url("https://cloudflare-dns.com/dns-query".toHttpUrl())
+                .includeIPv6(false)
+                .bootstrapDnsHosts(
+                    InetAddress.getByName("1.1.1.1"),
+                    InetAddress.getByName("1.0.0.1")
+                )
+                .build()
+        )
+
+        // 2순위: Google Public DoH
+        dohProviders.add(
+            DnsOverHttps.Builder()
+                .client(bootstrapClient)
+                .url("https://dns.google/dns-query".toHttpUrl())
+                .includeIPv6(false)
+                .bootstrapDnsHosts(
+                    InetAddress.getByName("8.8.8.8"),
+                    InetAddress.getByName("8.8.4.4")
+                )
+                .build()
+        )
+
+        // 3순위: Quad9 DoH
+        dohProviders.add(
+            DnsOverHttps.Builder()
+                .client(bootstrapClient)
+                .url("https://dns.quad9.net/dns-query".toHttpUrl())
+                .includeIPv6(false)
+                .bootstrapDnsHosts(
+                    InetAddress.getByName("9.9.9.9"),
+                    InetAddress.getByName("149.112.112.112")
+                )
+                .build()
+        )
     }
 
-    private fun resolveHostWithDoH(host: String): List<InetAddress> {
+    // 통신사 차단 IP(0.0.0.0, 127.x, 사설IP)와 IPv6를 배제하고 실제 공인 IPv4만 반환
+    private fun resolvePublicIpv4(host: String): List<Inet4Address> {
         dnsCache[host]?.let { return it }
-        val resolved = try {
-            dohDns.lookup(host)
-        } catch (e: Exception) {
-            InetAddress.getAllByName(host).toList()
+
+        for (provider in dohProviders) {
+            try {
+                val results = provider.lookup(host)
+                    .filterIsInstance<Inet4Address>()
+                    .filter { !it.isAnyLocalAddress && !it.isLoopbackAddress && !it.isSiteLocalAddress }
+                if (results.isNotEmpty()) {
+                    dnsCache[host] = results
+                    return results
+                }
+            } catch (_: Exception) {
+            }
         }
-        if (resolved.isNotEmpty()) {
-            dnsCache[host] = resolved
+
+        // 모든 DoH 실패 시 시스템 DNS에서 IPv4 추출
+        return try {
+            val fallback = InetAddress.getAllByName(host)
+                .filterIsInstance<Inet4Address>()
+                .filter { !it.isAnyLocalAddress && !it.isLoopbackAddress && !it.isSiteLocalAddress }
+            if (fallback.isNotEmpty()) {
+                dnsCache[host] = fallback
+            }
+            fallback
+        } catch (_: Exception) {
+            emptyList()
         }
-        return resolved
     }
 
-    // 진짜 Chromium 엔진이 직접 TLS/HTTP2 핸드셰이크를 수행하도록 Raw TCP 바이트만 중계하는 로컬 터널
+    // 여러 IPv4 후보 중 실제 연결이 성공하는 서버에 소켓 연결
+    private fun connectToAvailableIpv4(addresses: List<Inet4Address>, port: Int): Socket {
+        var lastException: Exception? = null
+        for (addr in addresses) {
+            val socket = Socket()
+            try {
+                socket.tcpNoDelay = true
+                socket.keepAlive = true
+                socket.connect(InetSocketAddress(addr, port), 6000)
+                return socket
+            } catch (e: Exception) {
+                lastException = e
+                try { socket.close() } catch (_: Exception) {}
+            }
+        }
+        throw lastException ?: Exception("No reachable IPv4 address")
+    }
+
     private fun startLocalConnectTunnel() {
         try {
-            val server = ServerSocket(0, 64, InetAddress.getByName("127.0.0.1"))
+            val server = ServerSocket(0, 128, InetAddress.getByName("127.0.0.1"))
             localProxyServer = server
             localProxyPort = server.localPort
             isProxyRunning = true
@@ -365,7 +434,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // BufferedReader를 쓰지 않고 바이트 단위로 \r\n을 읽어 이후 TLS ClientHello 바이트 손실 방지
     private fun readLineBytes(input: InputStream): String? {
         val baos = ByteArrayOutputStream()
         var prev = -1
@@ -385,8 +453,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun handleTunnelClient(client: Socket) {
         try {
-            client.soTimeout = 30000
+            client.soTimeout = 15000
             client.tcpNoDelay = true
+            client.keepAlive = true
             val clientIn = client.getInputStream()
             val clientOut = client.getOutputStream()
 
@@ -405,7 +474,6 @@ class MainActivity : AppCompatActivity() {
             val target = parts[1]
 
             if (method == "CONNECT") {
-                // 나머지 프록시 헤더 소비
                 while (true) {
                     val line = readLineBytes(clientIn) ?: break
                     if (line.isEmpty()) break
@@ -422,17 +490,25 @@ class MainActivity : AppCompatActivity() {
                     return
                 }
 
-                val addresses = resolveHostWithDoH(host)
-                val remote = Socket()
-                remote.tcpNoDelay = true
-                remote.connect(InetSocketAddress(addresses[0], port), 12000)
+                val addresses = resolvePublicIpv4(host)
+                if (addresses.isEmpty()) {
+                    clientOut.write("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n".toByteArray())
+                    clientOut.flush()
+                    client.close()
+                    return
+                }
+
+                val remote = connectToAvailableIpv4(addresses, port)
+
+                // 터널 개통 후 스트리밍 대기 중 끊기지 않도록 타임아웃 해제
+                client.soTimeout = 0
+                remote.soTimeout = 0
 
                 clientOut.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray())
                 clientOut.flush()
 
                 bridgeStreams(client, remote)
             } else {
-                // 일반 HTTP 요청 처리
                 val headerLines = mutableListOf<String>()
                 var hostHeader = ""
                 while (true) {
@@ -462,10 +538,15 @@ class MainActivity : AppCompatActivity() {
                     target
                 }
 
-                val addresses = resolveHostWithDoH(cleanHost)
-                val remote = Socket()
-                remote.tcpNoDelay = true
-                remote.connect(InetSocketAddress(addresses[0], port), 12000)
+                val addresses = resolvePublicIpv4(cleanHost)
+                if (addresses.isEmpty()) {
+                    client.close()
+                    return
+                }
+
+                val remote = connectToAvailableIpv4(addresses, port)
+                client.soTimeout = 0
+                remote.soTimeout = 0
 
                 val remoteOut = remote.getOutputStream()
                 val rebuilt = StringBuilder("$method $path ${parts[2]}\r\n")
